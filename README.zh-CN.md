@@ -1,0 +1,130 @@
+# Pika 铸造发射合约
+
+[English](README.md)
+
+这是 Pika 在 OpenFour 上的第二种发射模式「铸造发射」（Mint 模式）的合约，提交 OpenFour 审核。它和 Pika 的曲线发射（在 `pika-meme/pika-contracts` 审核）是分开的：两者不共用合约、存储或角色，这里的东西也不改动曲线发射已经登记或部署的任何合约。
+
+铸造代币和别的 OpenFour 代币一样由 OpenFour Core 创建：登记过的代币实现的 EIP-1167 克隆，地址尾号 6666。不同的是它**没有内盘**：
+
+1. 平台服务端在创建交易里带一笔 0.000000001 USDT 的技术性首购，铸造组合的迁移模块在这第一笔买入时就迁移。
+2. 全部供应交给铸造工厂，开始定价认购（种子期）。
+3. 之后代币在自己和 USDT 的 PancakeSwap V2 交易对上交易，受铸造市场合约的规则约束。
+
+## 给 OpenFour：需要登记的内容
+
+在 OpenFour 登记的是下面三个合约。它们用 OpenFour 的编译环境构建：solc 0.8.24、`paris`、via-IR、optimizer 200、不用 transient 存储。`script/build_openfour.sh` 负责构建，部署脚本从这份产物部署它们。
+
+| 合约 | Registry 条目 | 标签（`descriptor()`） |
+| --- | --- | --- |
+| `src/PikaMintToken.sol` | 代币实现 | `token.pika.mint` |
+| `src/openfour/PikaMintTokenModule.sol` | 模块，kind 0（Token） | `module.token.pika_mint` |
+| `src/openfour/PikaMintMigrateModule.sol` | 模块，kind 4（Migrate） | `module.migrate.pika_mint` |
+
+铸造组合用上面两个模块。vault、curve、trade 三个槽位用 OpenFour 的标准模块 `VAULT_BASIC`、`CURVE_BONDING`、`TRADE_SIMPLE`，和 Pika 线上的曲线组合 `1778027615737` 一样。组合的 validator 是铸造工厂 `PikaMintFactory`，它只接受：
+
+- `saleAmount` 8 亿、`raiseAmount` 10,000 USDT；
+- vault / curve / trade / migrate / custom-data 参数为空；
+- `tokenParams` = `abi.encode(LaunchParams)`，并且在平台参数范围内；
+- 代币是部署时绑定的实现的克隆。
+
+迁移模块和工厂都会拒绝首购买走超过 1,000 枚代币的创建；工厂还要求这些代币按开池价折算不超过 1 USDT。
+
+`script/DeployPikaMintMainnet.s.sol` 会打印需要登记的地址（"FOR FOUR.MEME" 开头的几行）。平台 Safe 允许组合 id（`PikaMintConfig.setPreset`）之前，工厂拒绝一切创建。
+
+## 生命周期和资金流
+
+1. **创建。** OpenFour Core 创建并初始化代币，代币模块保存发行参数。技术性首购在同一笔交易里触发迁移：迁移模块把全部 10 亿枚交给工厂，工厂克隆出这个项目的种子期合约。
+
+2. **种子期（`PikaMintSeed`）。**
+   - 定价认购，目标 10,000 USDT，每个地址最多 100 USDT。
+   - 每笔认购都要平台服务端给认购人的 EIP-712 签名。
+   - 先到先得，最后一笔部分成交。项目也可以选择允许超募：截止前一直接受认购，按比例成交，多的退回。
+   - 截止时没达到门槛（至少 30%），或截止后宽限期内没开池，每个认购人全额退回 USDT。
+
+3. **开池。** 到期后任何人都能开池。成交的 USDT 先付国库份额，项目钱包 80%、平台 20%；其余按开池价配上代币加进 PancakeSwap V2 交易对，LP 给 `0xdead`。开池只接受空的交易对，开池前代币只能在项目自己的账户之间转，所以没人能抢先建池。认购人的代币分批推送，也可以自己领取。剩下的供应：
+   - **普通铸造：** 进 `0xdead`。价格由国库份额唯一确定，10,000 ×（2 − 份额）÷ 10 亿 USDT / 枚，收满时 10 亿全部分出。
+   - **登阶门票：** 销毁，记成门票合约在代币上的铸币额度（`mintable()`）。
+
+4. **登阶门票（`PikaStairMint`），第 1～360 天。**
+   - **门票和额度。** 用 USDT 买门票。每次 Mint 都要服务端为这个钱包签当天额度，还要核对终身上限、当天全局额度和 TWAP 暂停规则。代币在额度内按需铸出，任何时候总量 + 额度 ≤ 10 亿。
+   - **付款去向。** 国库份额当场付出（80% / 20%）。底池份额里先由 α 在交易对上买到当天涨停价为止，其余加池，LP 给 `0xdead`。
+   - **涨价和结束。** 票价和底价按轮上涨。第 361 天（UTC+8）起额度永久作废，`finish` 把剩下的零头转走。
+
+5. **交易（`PikaMintMarket`）。** 代币每次和自己的交易对之间转账都问市场合约：
+   - **放行哪些转出。** 从交易对转出时，只放行已付清的买入（交易对的恒定乘积检查已成立）和撤流动性，闪电兑换和 skim 一律拒绝。
+   - **涨停。** 保护期内（登阶门票第 1～360 天），买入不得把价格推过当天的涨停价。
+   - **税和平台费。** 交易税（每个方向 0～5%）和 0.3% 平台费都以代币收取，交给项目的税款分配合约。任何路由、聚合器、钱包都直接在 PancakeSwap 交易对上交易；Pika 路由（`PikaMintRouter`）只多一个「买到涨停为止」。
+   - **其他交易场所。** 开池前，以及登阶门票的第 1～360 天，和其他认得出的交易场所之间的转账都拒绝：V2 / V3 池子及分叉、Trader Joe、iZiSwap、Maverick、DODO、Curve 式池子和 PancakeSwap StableSwap、Uniswap v4 / Pancake Infinity 金库、Balancer 式金库、BentoBox。普通铸造开池后可以在任何地方交易。
+
+6. **税款分配（`PikaMintTaxSplitter`）。** `settle()` 把销毁份额直接销毁，其余在均价附近限量卖成 USDT，按项目固定的比例分给持有者分红、加池、项目钱包，平台费给平台。分红发 USDT，创建时也可以选择发本币。`claim` 不能发到交易对。
+
+7. **限价单和加池。**
+   - **限价单（`PikaMintOrderBook`）。** 买单托管 USDT，卖单只要授权；平台 keeper 按不差于限价（按均价）成交，下单人随时可以撤单。
+   - **加池（`PikaMintLiquidity`）。** 在项目的交易对上加池、撤池不收卖出税和平台费，市场合约通过一次性绑定认得它。
+
+## 角色和信任
+
+- **没有任何合约留有管理员动用户资金的入口。**
+  - 种子期：退款和领取都不需要签名，也不需要 owner。
+  - 门票、税款分配、挂单合约：没有 owner。
+  - 市场合约和工厂：一次性绑定由部署钱包在部署时完成，不能重做。
+- **`PikaMintConfig` 归平台金库 Safe**（2/3 多签，`0xcc9C0956fF06efE7CA9F6B44fF68B2161C0Aa877`）。它可以：
+  - 设置额度签名人和平台收款地址；
+  - 允许组合 id；
+  - 收窄（不能放宽）参数范围，只影响之后新建的项目；
+  - 暂停新建。
+
+  Safe 碰不到任何项目的资金。
+- **额度签名人**（主网 `0x5A04d41369262e75bCbdEC11B33A00762533cc32`，服务端持有的 EOA）。它决定谁能认购、每个钱包每天能 Mint 几张，都在项目的链上规则以内；拿不到资金，Safe 可以替换。
+- **Keeper。** 平台 keeper 负责推送种子期代币和退款、结算税款、成交限价单。这些调用任何人都能做，合约会检查结果，keeper 没有特殊权限。
+- **OpenFour Registry 的 owner（Four.meme）。** 即使换掉铸造组合的代币实现，也影响不到已有项目；工厂只接受部署时绑定的那个实现的克隆。
+
+## 仓库结构
+
+| 路径 | 内容 |
+| --- | --- |
+| `src/` | 全部铸造合约：`src/openfour/` 是两个 OpenFour 模块，`src/libraries/` 是克隆参数、V2 计算和费用计算，`src/interfaces/` 是发行参数类型。 |
+| `openfour/` | OpenFour 的公开接口、`OpenFourTypes`、`OpenFourToken` 及其依赖的 OpenZeppelin 4.9.6 文件，原样拷贝自 `four-meme-community/openfour-docs`（MIT，见 `openfour/README.md`）。 |
+| `pika/` | `PikaCodeBlob`：代币模块和 Pika 曲线合约共用的一个库。 |
+| `script/` | `DeployPikaMintMainnet.s.sol`（主网部署脚本，还没广播）和 `build_openfour.sh`。 |
+| `test/` | 单元测试和 BNB Chain 主网分叉测试（见下）。 |
+| `lib/` | 固定提交的 git 子模块：forge-std v1.12.0、OpenZeppelin Contracts v5.4.0。 |
+
+源码注释里有时引用 Pika 内部的设计文档（「design §n」、`docs/…`）和需求编号（需求 / R…），这些文档不在本仓库，注释本身写明了对应的规则。
+
+## 编译和测试
+
+需要 Foundry 和一个 BNB Chain 主网 RPC（普通全节点即可，分叉测试读当前状态）：
+
+```bash
+git clone --recurse-submodules https://github.com/pika-meme/pika-contracts-mint.git
+cd pika-contracts-mint
+./script/build_openfour.sh          # 用 OpenFour 的编译环境构建三个登记合约（out-openfour/）
+forge build
+RPC_URL=<bsc mainnet rpc> forge test
+```
+
+没有 `RPC_URL` 时分叉测试会跳过，`PIKA_FORK_BLOCK` 可以固定分叉块。一共 93 项，在打 tag 的提交上全部通过：
+
+| 测试 | 覆盖 |
+| --- | --- |
+| `PikaMintArgs.t.sol` | 克隆不可变参数的编码。 |
+| `PikaMintOpenFour.fork.t.sol` | 在主网分叉上经真实的 OpenFour Core 创建：尾号 6666、创建那一笔迁移、validator 的拒绝、首购过大或没有首购、只有登记的迁移模块能建项目。 |
+| `PikaMintLaunch.fork.t.sol` | 种子期（签名、上限、先到先得、超募、退款）、开池、登阶门票规则、轮次、到期、税款结算和分红。 |
+| `PikaMintMarket.fork.t.sol` | 对着真实 PancakeSwap V2 的市场规则：买、卖、流动性、涨停、拒绝闪电兑换和其他交易场所、税和平台费。 |
+| `PikaMintOrdersLiquidity.fork.t.sol` | 限价单（不差于限价成交、撤单、过期退款）和免税加池。 |
+| `DeployPikaMintMainnet.fork.t.sol` | 主网部署脚本：部署前的拒绝、部署后的核对、按 Four.meme 的做法登记、Safe 允许组合，再经真实 Core 创建一个登阶门票和一个普通铸造，开池并交易。 |
+| `probe/V2Mechanics.fork.t.sol` | 市场合约依赖的 PancakeSwap V2 机制。 |
+
+## 部署
+
+- **BNB Chain 主网：** 未部署，等本次审核和登记完成后再部署。
+- **BNB Chain 测试网：** 跑在 Pika 自己在测试网部署的 OpenFour 上（不是 Four.meme 的），组合 `1778000000109`，计价币是测试 USDT。
+
+  | 合约 | 地址 |
+  | --- | --- |
+  | 工厂 | `0x47d75933B084dd46C5104fB783Fc6600Cdb4d7D0` |
+  | 市场合约 | `0x01a35c17bE225F29Cd753349AB03e6dFeA1c48A0` |
+  | 代币实现 | `0xD3dED305E98E2B3D19085F7521905072e7a8aA13` |
+  | 代币模块 | `0x9d28E356Fc9DFa5e3222CA4C0e0E34C1289c9B9e` |
+  | 迁移模块 | `0x5dc5F631074cC7A3139DD2bBDb53E9BD04ab84a8` |

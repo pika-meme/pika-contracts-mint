@@ -1,0 +1,9 @@
+# Foundry
+out/
+cache/
+broadcast/
+out-openfour/
+cache-openfour/
+deployments/
+
+.env

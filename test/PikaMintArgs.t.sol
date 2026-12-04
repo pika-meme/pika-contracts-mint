@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.26;
+
+import { Test } from "forge-std/Test.sol";
+import { Clones } from "@openzeppelin/contracts/proxy/Clones.sol";
+import { PikaMintArgs } from "../src/libraries/PikaMintArgs.sol";
+import { LaunchParams, TaxSplit, StairParams } from "../src/interfaces/IPikaMintLaunch.sol";
+import { PikaMintSeed } from "../src/PikaMintSeed.sol";
+import { PikaStairMint } from "../src/PikaStairMint.sol";
+import { PikaMintTaxSplitter } from "../src/PikaMintTaxSplitter.sol";
+import { PikaMintMarket } from "../src/PikaMintMarket.sol";
+
+/// @dev Reads its own clone arguments the way the seed, ticket Mint and tax splitter do.
+contract ArgsProbe {
+    function head() external view returns (address, address, address) {
+        return (PikaMintArgs.factory(), PikaMintArgs.token(), PikaMintArgs.quote());
+    }
+
+    function params() external view returns (LaunchParams memory) {
+        return PikaMintArgs.params();
+    }
+
+    function taxSplit() external view returns (TaxSplit memory) {
+        return PikaMintArgs.taxSplit();
+    }
+
+    function stairParams() external view returns (StairParams memory) {
+        return PikaMintArgs.stairParams();
+    }
+
+    function field(uint256 offset, uint256 size) external view returns (uint256) {
+        return PikaMintArgs.param(offset, size);
+    }
+
+    function tail(uint256 size) external view returns (uint256) {
+        return PikaMintArgs.number(PikaMintArgs.TAIL, size);
+    }
+}
+
+/// @notice `PikaMintArgs` (2026-12-03): whatever the parameters, a clone reads back exactly what the factory packed.
+contract PikaMintArgsTest is Test {
+    ArgsProbe probe = new ArgsProbe();
+
+    function test_packedLength() public pure {
+        LaunchParams memory p;
+        assertEq(PikaMintArgs.pack(p).length, PikaMintArgs.PARAMS_LENGTH);
+    }
+
+    function testFuzz_roundTrip(
+        address factory,
+        address token,
+        address quote,
+        LaunchParams memory p,
+        uint64 extra
+    ) public {
+        address clone = Clones.cloneWithImmutableArgs(
+            address(probe), PikaMintArgs.encode(factory, token, quote, p, abi.encodePacked(extra))
+        );
+        ArgsProbe c = ArgsProbe(clone);
+        (address f, address t, address q) = c.head();
+        assertEq(f, factory);
+        assertEq(t, token);
+        assertEq(q, quote);
+        assertEq(abi.encode(c.params()), abi.encode(p));
+        assertEq(abi.encode(c.taxSplit()), abi.encode(p.taxSplit));
+        assertEq(abi.encode(c.stairParams()), abi.encode(p.stairParams));
+        assertEq(c.field(PikaMintArgs.P_TREASURY_WALLET, 20), uint160(p.treasuryWallet));
+        assertEq(c.field(PikaMintArgs.P_OPEN_PRICE, 32), p.openPriceE18);
+        assertEq(c.field(PikaMintArgs.P_THRESHOLD_BPS, 2), p.thresholdBps);
+        assertEq(c.field(PikaMintArgs.P_TREASURY_BPS, 2), p.treasuryBps);
+        assertEq(c.field(PikaMintArgs.P_TAX_SPLIT + 8, 8), p.taxSplit.minHoldingTokens);
+        assertEq(c.field(PikaMintArgs.P_TAX_SPLIT + 16, 1) != 0, p.taxSplit.dividendInToken);
+        assertEq(c.field(PikaMintArgs.P_OVERSUBSCRIBE, 1) != 0, p.oversubscribe);
+        // The ticket Mint's single-field reads (PikaStairMint's S_… offsets).
+        assertEq(c.field(PikaMintArgs.P_STAIR_PARAMS + 0, 4), p.stairParams.baseTickets);
+        assertEq(c.field(PikaMintArgs.P_STAIR_PARAMS + 4, 2), p.stairParams.poolQuotaBps);
+        assertEq(c.field(PikaMintArgs.P_STAIR_PARAMS + 38, 4), p.stairParams.ticketsPerRound);
+        assertEq(c.field(PikaMintArgs.P_STAIR_PARAMS + 42, 2), p.stairParams.ticketPriceStepBps);
+        assertEq(c.field(PikaMintArgs.P_STAIR_PARAMS + 44, 2), p.stairParams.floorStepBps);
+        assertEq(c.field(PikaMintArgs.P_STAIR_PARAMS + 48, 2), p.stairParams.alphaBps);
+        assertEq(c.field(PikaMintArgs.P_STAIR_PARAMS + 50, 4), p.stairParams.walletCap);
+        assertEq(c.tail(8), extra);
+    }
+
+    /// @dev The seed, ticket Mint and tax splitter: their implementations refuse to start, a clone starts once and only
+    ///      from the factory its arguments name.
+    function test_initializeOnceByTheFactory() public {
+        LaunchParams memory p;
+        PikaMintMarket market = PikaMintMarket(address(0xbeef));
+        address[3] memory impls =
+            [address(new PikaMintSeed()), address(new PikaStairMint(market)), address(new PikaMintTaxSplitter(market))];
+        for (uint256 i; i < 3; ++i) {
+            vm.expectRevert();
+            PikaMintSeed(impls[i]).initialize();
+            address clone = Clones.cloneWithImmutableArgs(
+                impls[i],
+                PikaMintArgs.encode(address(this), address(1), address(2), p, abi.encodePacked(address(3), address(4)))
+            );
+            vm.prank(address(0xbad));
+            vm.expectRevert();
+            PikaMintSeed(clone).initialize();
+            PikaMintSeed(clone).initialize();
+            vm.expectRevert();
+            PikaMintSeed(clone).initialize();
+        }
+    }
+}
