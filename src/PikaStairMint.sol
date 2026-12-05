@@ -114,6 +114,7 @@ contract PikaStairMint is EIP712, ReentrancyGuardTransient {
     error DailyQuota();
     error ReserveExhausted();
     error Slippage(uint256 tokensOut, uint256 minTokensOut);
+    error CostExceeded(uint256 cost, uint256 maxCost);
 
     event Minted(
         address indexed account,
@@ -304,12 +305,17 @@ contract PikaStairMint is EIP712, ReentrancyGuardTransient {
     // ---------------------------------------------------------------------------------------------------------
 
     /// @notice Mint `tickets` tickets. `maxTickets` and `inviter` are what the server signed for the caller today
-    ///         (`signature`); `minTokensOut` is the least the caller accepts (滑点保护).
+    ///         (`signature`); `maxCost` is the most quote the caller pays and `minTokensOut` the least it accepts
+    ///         (滑点保护).
+    /// @dev The two bounds do not stand in for each other: a round filled by others while the transaction waits
+    ///      raises the ticket price, and at an unchanged delivery price the larger payment also delivers more tokens,
+    ///      so `minTokensOut` alone lets the payment grow up to the caller's allowance (review 2026-12-05 M1).
     function mint(
         uint256 tickets,
         uint256 maxTickets,
         address inviter,
         bytes calldata signature,
+        uint256 maxCost,
         uint256 minTokensOut,
         uint256 deadline
     ) external nonReentrant returns (uint256 tokensOut) {
@@ -319,6 +325,7 @@ contract PikaStairMint is EIP712, ReentrancyGuardTransient {
         if (exhausted()) revert ReserveExhausted();
         uint256 day = _admit(tickets, maxTickets, inviter, signature);
         uint256 cost = _sell(tickets);
+        if (cost > maxCost) revert CostExceeded(cost, maxCost);
         uint256 exec;
         (tokensOut, exec) = _execute(cost, minTokensOut);
         emit Minted(msg.sender, inviter, day, tickets, cost, tokensOut, exec, round);

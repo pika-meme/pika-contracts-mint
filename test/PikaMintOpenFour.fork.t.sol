@@ -190,7 +190,7 @@ contract PikaMintOpenFourForkTest is Test {
         PikaStairMint stair = PikaStairMint(factory.stairOf(token));
         vm.startPrank(u);
         IERC20(USDT).approve(address(stair), type(uint256).max);
-        uint256 minted = stair.mint(1, 10, address(0), _quota(stair, u, 10), 0, block.timestamp);
+        uint256 minted = stair.mint(1, 10, address(0), _quota(stair, u, 10), type(uint256).max, 0, block.timestamp);
         vm.stopPrank();
         assertGt(minted, 0);
     }

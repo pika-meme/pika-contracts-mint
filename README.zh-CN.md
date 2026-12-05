@@ -104,11 +104,11 @@ forge build
 RPC_URL=<bsc mainnet rpc> forge test
 ```
 
-没有 `RPC_URL` 时分叉测试会跳过，`PIKA_FORK_BLOCK` 可以固定分叉块。一共 94 项，在打 tag 的提交上全部通过：
+没有 `RPC_URL` 时分叉测试会跳过，`PIKA_FORK_BLOCK` 可以固定分叉块。一共 96 项，在打 tag 的提交上全部通过：
 
 | 测试 | 覆盖 |
 | --- | --- |
-| `PikaMintArgs.t.sol` | 克隆不可变参数的编码。 |
+| `PikaMintArgs.t.sol` | 克隆不可变参数的编码；代币模块公布的参数描述和 `abi.encode(LaunchParams)` 一致。 |
 | `PikaMintOpenFour.fork.t.sol` | 在主网分叉上经真实的 OpenFour Core 创建：尾号 6666、创建那一笔迁移、validator 的拒绝、首购过大或没有首购、只有登记的迁移模块能建项目。 |
 | `PikaMintLaunch.fork.t.sol` | 种子期（签名、上限、先到先得、超募、退款）、开池、登阶门票规则、轮次、到期、税款结算和分红。 |
 | `PikaMintMarket.fork.t.sol` | 对着真实 PancakeSwap V2 的市场规则：买、卖、流动性、涨停、拒绝闪电兑换和其他交易场所、税和平台费。 |
@@ -118,6 +118,10 @@ RPC_URL=<bsc mainnet rpc> forge test
 
 ## 版本
 
+- **`v1.2.0`**（2026-12-05）：对铸造合约再做了一次审查后的改动：
+  - `PikaStairMint.mint` 加参数 `maxCost`，在 `signature` 后面：`mint(tickets, maxTickets, inviter, signature, maxCost, minTokensOut, deadline)`，付款超过它就以 `CostExceeded(cost, maxCost)` 回滚。之前，交易等待期间别人买完本轮会让这笔 Mint 按新票价付款（以调用者的授权为限）；成交价不变时多付的钱也多换代币，所以 `minTokensOut` 拦不住。
+  - `PikaMintTokenModule.moduleEncodeSchema()` 补上 `LaunchParams` 的第 11 个字段 `oversubscribe`：按公布的字段依次编码就是 `abi.encode(LaunchParams)`。之前公布的 10 个字段比工厂解码需要的少一个字。
+  - 在 OpenFour 登记的三个合约里，`PikaMintTokenModule` 有改动（只改参数描述）；`PikaMintToken`、`PikaMintMigrateModule` 的字节码和 `v1.1.0` 一致。
 - **`v1.1.0`**（2026-12-05）：外部审计指出 `v1.0.0` 里每轮 1 张票加底价每轮上涨时，底价会涨到 `uint256` 的边上，让这个项目的门票 Mint 停住（不涉及资金安全）。改动：
   - `PikaMintConfig`：`Bounds.minTicketsPerRound`，硬下限 100（`HARD_MIN_TICKETS_PER_ROUND`）。`Bounds` 结构多一个字段，`bounds()`、`hardLimits()`、`setBounds()` 和 `BoundsSet` 的结构跟着变。
   - `PikaMintFactory`：每轮张数低于下限的项目不能创建。
@@ -128,12 +132,12 @@ RPC_URL=<bsc mainnet rpc> forge test
 ## 部署
 
 - **BNB Chain 主网：** 未部署，等本次审核和登记完成后再部署。
-- **BNB Chain 测试网：** 跑在 Pika 自己在测试网部署的 OpenFour 上（不是 Four.meme 的），组合 `1778000000109`，计价币是测试 USDT。按 `v1.0.0` 部署，`v1.1.0` 的改动还没有部署到测试网。
+- **BNB Chain 测试网：** 跑在 Pika 自己在测试网部署的 OpenFour 上（不是 Four.meme 的），组合 `1778000000110`，计价币是测试 USDT。按 `v1.1.0` 部署，`v1.2.0` 的改动还没有部署到测试网。
 
   | 合约 | 地址 |
   | --- | --- |
-  | 工厂 | `0x47d75933B084dd46C5104fB783Fc6600Cdb4d7D0` |
-  | 市场合约 | `0x01a35c17bE225F29Cd753349AB03e6dFeA1c48A0` |
-  | 代币实现 | `0xD3dED305E98E2B3D19085F7521905072e7a8aA13` |
-  | 代币模块 | `0x9d28E356Fc9DFa5e3222CA4C0e0E34C1289c9B9e` |
-  | 迁移模块 | `0x5dc5F631074cC7A3139DD2bBDb53E9BD04ab84a8` |
+  | 工厂 | `0x15F6A2239fbB4bDfbAA26516c280169F91D3B53e` |
+  | 市场合约 | `0x4c9Fb2a20b07e5CbE2B130eC63A95A655561a482` |
+  | 代币实现 | `0xeC274BA69a62a6bEf800eA7212c2b494b5539b5D` |
+  | 代币模块 | `0x90e780aa95FDB33F5a3B792016A36c75b4339CD3` |
+  | 迁移模块 | `0xf61E5156D6C14eA8E8AB6376d6796c7467f3b97a` |

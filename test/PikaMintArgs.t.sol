@@ -9,6 +9,8 @@ import { PikaMintSeed } from "../src/PikaMintSeed.sol";
 import { PikaStairMint } from "../src/PikaStairMint.sol";
 import { PikaMintTaxSplitter } from "../src/PikaMintTaxSplitter.sol";
 import { PikaMintMarket } from "../src/PikaMintMarket.sol";
+import { PikaMintTokenModule } from "../src/openfour/PikaMintTokenModule.sol";
+import { ModuleEncodeSchema } from "openfour/libraries/OpenFourTypes.sol";
 
 /// @dev Reads its own clone arguments the way the seed, ticket Mint and tax splitter do.
 contract ArgsProbe {
@@ -103,5 +105,48 @@ contract PikaMintArgsTest is Test {
             vm.expectRevert();
             PikaMintSeed(clone).initialize();
         }
+    }
+}
+
+/// @notice The token module's published schema (`IOpenFourModuleSchema`): an integrator that encodes the listed fields
+///         flat, in order, produces exactly the `abi.encode(LaunchParams)` the factory decodes (review 2026-12-05 L1:
+///         the list ended before `oversubscribe`, a word short of what `abi.decode` needs).
+contract PikaMintSchemaTest is Test {
+    function testFuzz_schemaIsTheWholeLaunchParams(LaunchParams memory p) public {
+        ModuleEncodeSchema memory schema = new PikaMintTokenModule(address(this), address(this)).moduleEncodeSchema();
+        string[11] memory names = [
+            "treasuryWallet", "openPriceE18", "durationDays", "thresholdBps", "treasuryBps", "buyTaxBps", "sellTaxBps",
+            "taxSplit", "stair", "stairParams", "oversubscribe"
+        ];
+        string[11] memory types = [
+            "address", "uint256", "uint32", "uint16", "uint16", "uint16", "uint16",
+            "(uint16,uint16,uint16,uint16,uint64,bool)", "bool",
+            "(uint32,uint16,uint256,uint32,uint16,uint16,uint16,uint16,uint32)", "bool"
+        ];
+        assertEq(schema.params.length, 11);
+        for (uint256 i; i < 11; i++) {
+            assertEq(schema.params[i].name, names[i]);
+            assertEq(schema.params[i].abiType, types[i]);
+        }
+        // The flat encoding of those eleven values, typed as the schema says.
+        bytes memory flat = abi.encode(
+            p.treasuryWallet,
+            p.openPriceE18,
+            p.durationDays,
+            p.thresholdBps,
+            p.treasuryBps,
+            p.buyTaxBps,
+            p.sellTaxBps,
+            p.taxSplit,
+            p.stair,
+            p.stairParams,
+            p.oversubscribe
+        );
+        assertEq(flat, abi.encode(p));
+        assertEq(abi.encode(this.decode(flat)), abi.encode(p));
+    }
+
+    function decode(bytes calldata encoded) external pure returns (LaunchParams memory) {
+        return abi.decode(encoded, (LaunchParams));
     }
 }

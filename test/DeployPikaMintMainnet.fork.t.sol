@@ -206,7 +206,7 @@ contract DeployPikaMintMainnetForkTest is Test {
         bytes memory quota = _quota(d.market, stairMint, u, 10);
         vm.startPrank(u);
         IERC20(USDT).approve(address(stairMint), type(uint256).max);
-        assertGt(stairMint.mint(1, 10, address(0), quota, 0, block.timestamp), 0, "a ticket");
+        assertGt(stairMint.mint(1, 10, address(0), quota, type(uint256).max, 0, block.timestamp), 0, "a ticket");
         vm.stopPrank();
     }
 

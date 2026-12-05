@@ -71,7 +71,7 @@ contract PikaMintTokenModule is PikaMintModuleBase, IOpenFourTokenModule, IOpenF
     /// @notice `tokenParams` is `abi.encode(LaunchParams)` (all fields static, so a flat encoding of these fields in
     ///         this order is the same bytes). Ranges are the Mint factory's (需求 3.11.1 参数总表).
     function moduleEncodeSchema() external pure returns (ModuleEncodeSchema memory) {
-        ParamDescriptor[] memory p = new ParamDescriptor[](10);
+        ParamDescriptor[] memory p = new ParamDescriptor[](11);
         p[0] = ParamDescriptor("treasuryWallet", "address", 0, false, "Treasury wallet", "", "Receives 80% of the treasury share and the project tax share", "", "");
         p[1] = ParamDescriptor(
             "openPriceE18", "uint256", 18, false, "Open price (USDT per token)", "0.001", "", "0.0001", "1000"
@@ -101,6 +101,17 @@ contract PikaMintTokenModule is PikaMintModuleBase, IOpenFourTokenModule, IOpenF
             "Stair parameters",
             "(30,500,10000000000000000000,1500,1000,500,1500,3000,100)",
             "base tickets, pool quota, ticket price, tickets per round, ticket step, floor step, limit, alpha, cap",
+            "",
+            ""
+        );
+        p[10] = ParamDescriptor(
+            "oversubscribe",
+            "bool",
+            0,
+            false,
+            "Allow oversubscription",
+            "false",
+            "false: first come, first served; true: no total cap, filled pro rata at the deadline",
             "",
             ""
         );

@@ -466,7 +466,7 @@ contract PikaMintLaunchForkTest is Test {
         _approve(stair, u);
         vm.prank(u);
         vm.expectRevert(PikaStairMint.ReserveExhausted.selector);
-        stair.mint(1, 10, address(0), sig, 0, block.timestamp);
+        stair.mint(1, 10, address(0), sig, type(uint256).max, 0, block.timestamp);
     }
 
     function test_stair_quotasAndSignature() public {
@@ -477,15 +477,15 @@ contract PikaMintLaunchForkTest is Test {
         _approve(stair, u);
         vm.prank(u);
         vm.expectRevert(PikaStairMint.PersonalQuota.selector);
-        stair.mint(11, 10, address(0), sig, 0, block.timestamp);
+        stair.mint(11, 10, address(0), sig, type(uint256).max, 0, block.timestamp);
         // A signature for another wallet, another day or another limit does not pass.
         vm.prank(u);
         vm.expectRevert(PikaStairMint.InvalidSignature.selector);
-        stair.mint(1, 11, address(0), sig, 0, block.timestamp);
+        stair.mint(1, 11, address(0), sig, type(uint256).max, 0, block.timestamp);
         bytes memory other = _sign(stair, u, day + 1, 10, address(0));
         vm.prank(u);
         vm.expectRevert(PikaStairMint.InvalidSignature.selector);
-        stair.mint(1, 10, address(0), other, 0, block.timestamp);
+        stair.mint(1, 10, address(0), other, type(uint256).max, 0, block.timestamp);
         // The day's global quota (70): seven wallets take 10 each, the eighth is refused.
         for (uint256 i; i < 7; ++i) {
             address w = _funded(string.concat("w", vm.toString(i)), 1_000e18);
@@ -496,7 +496,7 @@ contract PikaMintLaunchForkTest is Test {
         _approve(stair, late);
         vm.prank(late);
         vm.expectRevert(PikaStairMint.DailyQuota.selector);
-        stair.mint(1, 10, address(0), lateSig, 0, block.timestamp);
+        stair.mint(1, 10, address(0), lateSig, type(uint256).max, 0, block.timestamp);
     }
 
     function test_stair_walletCap() public {
@@ -509,9 +509,9 @@ contract PikaMintLaunchForkTest is Test {
         bytes memory sig = _sign(stair, u, market.today(), 20, address(0));
         vm.prank(u);
         vm.expectRevert(PikaStairMint.WalletCap.selector);
-        stair.mint(5, 20, address(0), sig, 0, block.timestamp);
+        stair.mint(5, 20, address(0), sig, type(uint256).max, 0, block.timestamp);
         vm.prank(u);
-        stair.mint(4, 20, address(0), sig, 0, block.timestamp);
+        stair.mint(4, 20, address(0), sig, type(uint256).max, 0, block.timestamp);
         assertEq(stair.walletTickets(u), 10);
     }
 
@@ -532,7 +532,7 @@ contract PikaMintLaunchForkTest is Test {
         uint256 floor = stair.floorPriceE18();
         uint256 price = stair.ticketPrice();
         vm.prank(u);
-        uint256 out = stair.mint(1, 10, address(0), sig, 0, block.timestamp);
+        uint256 out = stair.mint(1, 10, address(0), sig, type(uint256).max, 0, block.timestamp);
         assertApproxEqRel(out, price * 1e18 / floor, 1e15, "priced at the floor, not the lower market price");
         // Lift the price well above the floor, let the TWAP settle, then a 5% drop pauses until the TWAP catches up.
         address buyer = _funded("buyer", 10_000e18);
@@ -601,6 +601,41 @@ contract PikaMintLaunchForkTest is Test {
         assertEq(stair.ticketPrice(), 11e18, "the ticket price never falls");
     }
 
+    /// @dev Review 2026-12-05 M1: a round filled by others while a Mint waits raises its payment; the larger payment
+    ///      also delivers more tokens, so only `maxCost` holds the caller to the quoted amount.
+    function test_stair_maxCostCapsThePayment() public {
+        LaunchParams memory p = _stairParams();
+        p.stairParams.ticketsPerRound = 100;
+        p.stairParams.baseTickets = 1000;
+        p.stairParams.walletCap = 1000;
+        (, PikaStairMint stair) = _opened(p);
+        address other = _funded("other", 10_000e18);
+        address u = _funded("u", 1_000e18);
+        _mint(stair, other, 99, 1000);
+        uint256 quoted = stair.costOf(1);
+        assertEq(quoted, 10e18);
+        uint256 minOut = quoted * 1e18 / stair.spotPriceE18() * 90 / 100;
+        // Someone else takes the round's last ticket first.
+        _mint(stair, other, 1, 1000);
+        assertEq(stair.costOf(1), 11e18, "the next round costs 10% more");
+
+        bytes memory sig = _sign(stair, u, market.today(), 1000, address(0));
+        _approve(stair, u); // an allowance beyond the quote
+        vm.prank(u);
+        vm.expectRevert(abi.encodeWithSelector(PikaStairMint.CostExceeded.selector, 11e18, quoted));
+        stair.mint(1, 1000, address(0), sig, quoted, minOut, block.timestamp);
+        assertEq(IERC20(USDT).balanceOf(u), 1_000e18, "nothing was taken");
+        assertEq(stair.walletTickets(u), 0);
+        assertEq(stair.round(), 2);
+        assertEq(stair.soldInRound(), 0, "the refused ticket is not counted");
+
+        // A cap at the new price goes through, at exactly that price.
+        vm.prank(u);
+        stair.mint(1, 1000, address(0), sig, 11e18, minOut, block.timestamp);
+        assertEq(IERC20(USDT).balanceOf(u), 1_000e18 - 11e18);
+        assertEq(stair.walletTickets(u), 1);
+    }
+
     function test_stair_closesAfterDay360_slippageGuard() public {
         (PikaMintToken token, PikaStairMint stair) = _opened(_stairParams());
         address u = _funded("u", 1_000e18);
@@ -608,14 +643,14 @@ contract PikaMintLaunchForkTest is Test {
         _approve(stair, u);
         vm.prank(u);
         vm.expectPartialRevert(PikaStairMint.Slippage.selector);
-        stair.mint(1, 10, address(0), sig, 1_000_000e18, block.timestamp);
+        stair.mint(1, 10, address(0), sig, type(uint256).max, 1_000_000e18, block.timestamp);
         vm.expectRevert(PikaStairMint.InvalidState.selector);
         stair.finish(); // not before day 361
         vm.warp(stair.endTs());
         sig = _sign(stair, u, market.today(), 10, address(0));
         vm.prank(u);
         vm.expectRevert(PikaStairMint.MintClosed.selector);
-        stair.mint(1, 10, address(0), sig, 0, block.timestamp);
+        stair.mint(1, 10, address(0), sig, type(uint256).max, 0, block.timestamp);
         assertFalse(token.guarded(), "day 361: the guard is over too");
         // R28-30: the allowance left is void from day 361 (nothing to send to 0xdead); `finish` sends on only what
         // is held here, once.
@@ -1459,7 +1494,7 @@ contract PikaMintLaunchForkTest is Test {
         bytes memory sig = _sign(stair, u, market.today(), maxTickets, address(0));
         _approve(stair, u);
         vm.prank(u);
-        return stair.mint(tickets, maxTickets, address(0), sig, 0, block.timestamp);
+        return stair.mint(tickets, maxTickets, address(0), sig, type(uint256).max, 0, block.timestamp);
     }
 
     function _sign(PikaStairMint stair, address account, uint256 day, uint256 maxTickets, address inviter)

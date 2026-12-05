@@ -138,12 +138,12 @@ forge build
 RPC_URL=<bsc mainnet rpc> forge test
 ```
 
-Without `RPC_URL` the fork tests are skipped. `PIKA_FORK_BLOCK` pins the fork block. 94 tests, all passing at the
+Without `RPC_URL` the fork tests are skipped. `PIKA_FORK_BLOCK` pins the fork block. 96 tests, all passing at the
 tagged commit:
 
 | Test | What it covers |
 | --- | --- |
-| `PikaMintArgs.t.sol` | Clone immutable-argument encoding. |
+| `PikaMintArgs.t.sol` | Clone immutable-argument encoding; the token module's published parameter schema against `abi.encode(LaunchParams)`. |
 | `PikaMintOpenFour.fork.t.sol` | Creation through the real OpenFour Core on a mainnet fork: address ending 6666, migration in the creation transaction, validator refusals, oversized or missing creation buys, only the recorded migrate module creating a launch. |
 | `PikaMintLaunch.fork.t.sol` | Seed sale (signatures, caps, first come first served, oversubscription, refunds), opening, 登阶门票 Mint rules, rounds, expiry, tax settlement and dividends. |
 | `PikaMintMarket.fork.t.sol` | Market rules against the real PancakeSwap V2: buys, sales, liquidity, price limit, refused flash swaps and foreign venues, tax and fee. |
@@ -153,6 +153,17 @@ tagged commit:
 
 ## Versions
 
+- **`v1.2.0`** (2026-12-05), after a further review of the Mint contracts:
+  - `PikaStairMint.mint` takes `maxCost`, after `signature`:
+    `mint(tickets, maxTickets, inviter, signature, maxCost, minTokensOut, deadline)`. A payment above it reverts with
+    `CostExceeded(cost, maxCost)`. Before, a round filled by others while a Mint waited raised its payment, up to the
+    caller's allowance: `minTokensOut` did not bound it, because at an unchanged delivery price the larger payment
+    also delivers more tokens.
+  - `PikaMintTokenModule.moduleEncodeSchema()` lists `oversubscribe`, the eleventh field of `LaunchParams`: the flat
+    encoding of the published fields is now `abi.encode(LaunchParams)`. The ten fields published before were a word
+    short of what the factory decodes.
+  - Of the three contracts registered with OpenFour, `PikaMintTokenModule` changes (the schema only);
+    `PikaMintToken` and `PikaMintMigrateModule` build to the same bytecode as `v1.1.0`.
 - **`v1.1.0`** (2026-12-05), after an external review of `v1.0.0` found that one ticket per round with a rising
   floor could take the floor to the edge of `uint256` and halt a launch's ticket Mint (no funds at risk):
   - `PikaMintConfig`: `Bounds.minTicketsPerRound`, hard limit 100 (`HARD_MIN_TICKETS_PER_ROUND`). The `Bounds` struct
@@ -167,12 +178,12 @@ tagged commit:
 
 - **BNB Chain mainnet:** not deployed. Deployment waits for this review and the registration.
 - **BNB Chain testnet:** runs on Pika's own deployment of OpenFour on testnet (not Four.meme's), preset
-  `1778000000109`, quote a test USDT. Deployed from `v1.0.0`; the changes of `v1.1.0` are not deployed there yet.
+  `1778000000110`, quote a test USDT. Deployed from `v1.1.0`; the changes of `v1.2.0` are not deployed there yet.
 
   | Contract | Address |
   | --- | --- |
-  | Factory | `0x47d75933B084dd46C5104fB783Fc6600Cdb4d7D0` |
-  | Market | `0x01a35c17bE225F29Cd753349AB03e6dFeA1c48A0` |
-  | Token implementation | `0xD3dED305E98E2B3D19085F7521905072e7a8aA13` |
-  | Token module | `0x9d28E356Fc9DFa5e3222CA4C0e0E34C1289c9B9e` |
-  | Migrate module | `0x5dc5F631074cC7A3139DD2bBDb53E9BD04ab84a8` |
+  | Factory | `0x15F6A2239fbB4bDfbAA26516c280169F91D3B53e` |
+  | Market | `0x4c9Fb2a20b07e5CbE2B130eC63A95A655561a482` |
+  | Token implementation | `0xeC274BA69a62a6bEf800eA7212c2b494b5539b5D` |
+  | Token module | `0x90e780aa95FDB33F5a3B792016A36c75b4339CD3` |
+  | Migrate module | `0xf61E5156D6C14eA8E8AB6376d6796c7467f3b97a` |
