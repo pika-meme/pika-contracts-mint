@@ -581,13 +581,15 @@ contract PikaMintLaunchForkTest is Test {
 
     function test_stair_roundsAdvance_floorRisesAndDecays() public {
         LaunchParams memory p = _stairParams();
-        p.stairParams.ticketsPerRound = 20;
+        p.stairParams.ticketsPerRound = 100; // the fewest a round may have
+        p.stairParams.baseTickets = 1000;
+        p.stairParams.walletCap = 1000;
         (, PikaStairMint stair) = _opened(p);
         address u = _funded("u", 10_000e18);
-        uint256 cost = stair.costOf(25);
-        assertEq(cost, 20 * 10e18 + 5 * 11e18, "20 at 10 USDT, 5 at 11 USDT");
+        uint256 cost = stair.costOf(125);
+        assertEq(cost, 100 * 10e18 + 25 * 11e18, "100 at 10 USDT, 25 at 11 USDT");
         uint256 usdtBefore = IERC20(USDT).balanceOf(u);
-        _mint(stair, u, 25, 30);
+        _mint(stair, u, 125, 130);
         assertEq(usdtBefore - IERC20(USDT).balanceOf(u), cost);
         assertEq(stair.round(), 2);
         assertEq(stair.ticketPrice(), 11e18);
@@ -939,6 +941,47 @@ contract PikaMintLaunchForkTest is Test {
         factory.validateLaunch(p);
         config.setBounds(config.hardLimits()); // and back
         p.stairParams.walletCap = 1000;
+        factory.validateLaunch(p);
+    }
+
+    /// @dev Review 2026-12-05: a round has at least 100 tickets (a hard limit; the platform may raise it), so that the
+    ///      floor and the ticket price, which grow by a step per round, stay within what the tickets cost.
+    function test_config_ticketsPerRoundHasALowerEnd() public {
+        assertEq(config.HARD_MIN_TICKETS_PER_ROUND(), 100);
+        assertEq(config.bounds().minTicketsPerRound, 100);
+        LaunchParams memory p = _stairParams();
+        bytes memory refused = abi.encodeWithSelector(PikaMintFactory.InvalidLaunch.selector, "tickets per round");
+        uint32[3] memory tooFew = [uint32(0), 1, 99];
+        for (uint256 i; i < tooFew.length; ++i) {
+            p.stairParams.ticketsPerRound = tooFew[i];
+            vm.expectRevert(refused);
+            factory.validateLaunch(p);
+        }
+        p.stairParams.ticketsPerRound = 100;
+        factory.validateLaunch(p);
+        p.stairParams.ticketsPerRound = 1_000_001;
+        vm.expectRevert(refused);
+        factory.validateLaunch(p);
+
+        Bounds memory b = config.hardLimits();
+        b.minTicketsPerRound = 99;
+        vm.expectRevert(PikaMintConfig.OutsideHardLimits.selector);
+        config.setBounds(b);
+        b.minTicketsPerRound = 2000;
+        b.maxTicketsPerRound = 1999;
+        vm.expectRevert(PikaMintConfig.OutsideHardLimits.selector);
+        config.setBounds(b);
+        b.maxTicketsPerRound = 1_000_000;
+        b.minTicketsPerRound = 1500; // the platform raises it to the preset
+        config.setBounds(b);
+        p.stairParams.ticketsPerRound = 1499;
+        vm.expectRevert(refused);
+        factory.validateLaunch(p);
+        p.stairParams.ticketsPerRound = 1500;
+        factory.validateLaunch(p);
+        // A plain Mint has no rounds: its (unused) 登阶门票 parameters are not checked.
+        p = _plainParams(2000);
+        p.stairParams.ticketsPerRound = 0;
         factory.validateLaunch(p);
     }
 

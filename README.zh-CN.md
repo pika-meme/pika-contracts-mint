@@ -48,7 +48,7 @@
 4. **登阶门票（`PikaStairMint`），第 1～360 天。**
    - **门票和额度。** 用 USDT 买门票。每次 Mint 都要服务端为这个钱包签当天额度，还要核对终身上限、当天全局额度和 TWAP 暂停规则。代币在额度内按需铸出，任何时候总量 + 额度 ≤ 10 亿。
    - **付款去向。** 国库份额当场付出（80% / 20%）。底池份额里先由 α 在交易对上买到当天涨停价为止，其余加池，LP 给 `0xdead`。
-   - **涨价和结束。** 票价和底价按轮上涨。第 361 天（UTC+8）起额度永久作废，`finish` 把剩下的零头转走。
+   - **涨价和结束。** 票价和底价按轮上涨。每轮至少 100 张票；交付不出代币的 Mint 会回滚。第 361 天（UTC+8）起额度永久作废，`finish` 把剩下的零头转走。
 
 5. **交易（`PikaMintMarket`）。** 代币每次和自己的交易对之间转账都问市场合约：
    - **放行哪些转出。** 从交易对转出时，只放行已付清的买入（交易对的恒定乘积检查已成立）和撤流动性，闪电兑换和 skim 一律拒绝。
@@ -104,7 +104,7 @@ forge build
 RPC_URL=<bsc mainnet rpc> forge test
 ```
 
-没有 `RPC_URL` 时分叉测试会跳过，`PIKA_FORK_BLOCK` 可以固定分叉块。一共 93 项，在打 tag 的提交上全部通过：
+没有 `RPC_URL` 时分叉测试会跳过，`PIKA_FORK_BLOCK` 可以固定分叉块。一共 94 项，在打 tag 的提交上全部通过：
 
 | 测试 | 覆盖 |
 | --- | --- |
@@ -116,10 +116,19 @@ RPC_URL=<bsc mainnet rpc> forge test
 | `DeployPikaMintMainnet.fork.t.sol` | 主网部署脚本：部署前的拒绝、部署后的核对、按 Four.meme 的做法登记、Safe 允许组合，再经真实 Core 创建一个登阶门票和一个普通铸造，开池并交易。 |
 | `probe/V2Mechanics.fork.t.sol` | 市场合约依赖的 PancakeSwap V2 机制。 |
 
+## 版本
+
+- **`v1.1.0`**（2026-12-05）：外部审计指出 `v1.0.0` 里每轮 1 张票加底价每轮上涨时，底价会涨到 `uint256` 的边上，让这个项目的门票 Mint 停住（不涉及资金安全）。改动：
+  - `PikaMintConfig`：`Bounds.minTicketsPerRound`，硬下限 100（`HARD_MIN_TICKETS_PER_ROUND`）。`Bounds` 结构多一个字段，`bounds()`、`hardLimits()`、`setBounds()` 和 `BoundsSet` 的结构跟着变。
+  - `PikaMintFactory`：每轮张数低于下限的项目不能创建。
+  - `PikaStairMint`：交付量为 0 的 Mint 回滚（`InvalidAmount`），不管 `minTokensOut` 填多少。
+  - 在 OpenFour 登记的三个合约（`PikaMintToken`、`PikaMintTokenModule`、`PikaMintMigrateModule`）没有改动。
+- **`v1.0.0`**（2026-12-04）：第一个送审版本。
+
 ## 部署
 
 - **BNB Chain 主网：** 未部署，等本次审核和登记完成后再部署。
-- **BNB Chain 测试网：** 跑在 Pika 自己在测试网部署的 OpenFour 上（不是 Four.meme 的），组合 `1778000000109`，计价币是测试 USDT。
+- **BNB Chain 测试网：** 跑在 Pika 自己在测试网部署的 OpenFour 上（不是 Four.meme 的），组合 `1778000000109`，计价币是测试 USDT。按 `v1.0.0` 部署，`v1.1.0` 的改动还没有部署到测试网。
 
   | 合约 | 地址 |
   | --- | --- |

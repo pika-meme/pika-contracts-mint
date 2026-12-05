@@ -64,8 +64,9 @@ has allowed the preset id (`PikaMintConfig.setPreset`), the factory refuses ever
      within the allowance; total supply + allowance ≤ 1B at all times.
    - **Where the payment goes.** The treasury share goes out at once (80% / 20%). Of the pool share, α buys on the pair
      up to the day's price limit, and the rest is added as liquidity with its LP tokens to `0xdead`.
-   - **Price steps and the end.** Ticket price and floor step up by rounds. From day 361 (UTC+8) the allowance is void
-     for good, and `finish` sends the leftover dust on.
+   - **Price steps and the end.** Ticket price and floor step up by rounds. A round has at least 100 tickets, and a
+     Mint that would deliver no token reverts. From day 361 (UTC+8) the allowance is void for good, and `finish` sends
+     the leftover dust on.
 5. **Trading (`PikaMintMarket`).** The token asks the market on every transfer to or from its pair:
    - **Which transfers out of the pair pass.** Only paid buys (the pair's constant-product check already holds) and
      liquidity removals pass. Flash swaps and skims are refused.
@@ -137,7 +138,7 @@ forge build
 RPC_URL=<bsc mainnet rpc> forge test
 ```
 
-Without `RPC_URL` the fork tests are skipped. `PIKA_FORK_BLOCK` pins the fork block. 93 tests, all passing at the
+Without `RPC_URL` the fork tests are skipped. `PIKA_FORK_BLOCK` pins the fork block. 94 tests, all passing at the
 tagged commit:
 
 | Test | What it covers |
@@ -150,11 +151,23 @@ tagged commit:
 | `DeployPikaMintMainnet.fork.t.sol` | The mainnet deployment script: pre-flight refusals, deployment checks, registration as Four.meme would do it, the Safe allowing the preset, then a 登阶门票 and a plain Mint created through the real Core, opened and traded. |
 | `probe/V2Mechanics.fork.t.sol` | PancakeSwap V2 mechanics the market relies on. |
 
+## Versions
+
+- **`v1.1.0`** (2026-12-05), after an external review of `v1.0.0` found that one ticket per round with a rising
+  floor could take the floor to the edge of `uint256` and halt a launch's ticket Mint (no funds at risk):
+  - `PikaMintConfig`: `Bounds.minTicketsPerRound`, hard limit 100 (`HARD_MIN_TICKETS_PER_ROUND`). The `Bounds` struct
+    has one more field, so `bounds()`, `hardLimits()`, `setBounds()` and `BoundsSet` change shape.
+  - `PikaMintFactory`: refuses a launch with fewer tickets per round than the bound.
+  - `PikaStairMint`: a Mint whose delivery rounds to zero reverts (`InvalidAmount`), whatever `minTokensOut` is.
+  - The three contracts registered with OpenFour (`PikaMintToken`, `PikaMintTokenModule`, `PikaMintMigrateModule`)
+    are unchanged.
+- **`v1.0.0`** (2026-12-04): first version for review.
+
 ## Deployments
 
 - **BNB Chain mainnet:** not deployed. Deployment waits for this review and the registration.
 - **BNB Chain testnet:** runs on Pika's own deployment of OpenFour on testnet (not Four.meme's), preset
-  `1778000000109`, quote a test USDT.
+  `1778000000109`, quote a test USDT. Deployed from `v1.0.0`; the changes of `v1.1.0` are not deployed there yet.
 
   | Contract | Address |
   | --- | --- |

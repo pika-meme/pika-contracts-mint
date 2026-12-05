@@ -368,6 +368,9 @@ contract PikaStairMint is EIP712, ReentrancyGuardTransient {
         uint256 floor = floorPriceE18();
         if (exec < floor) exec = floor;
         tokensOut = cost * 1e18 / exec;
+        // A payment always delivers tokens, whatever the caller accepts. It also keeps the floor inside uint256: a
+        // round is only reached by a Mint that pays at least one wei of token at its floor (review 2026-12-05).
+        if (tokensOut == 0) revert InvalidAmount();
         if (tokensOut < minTokensOut) revert Slippage(tokensOut, minTokensOut);
         // What α bought is held here; the buyer's tokens beyond it are minted.
         address token_ = token();

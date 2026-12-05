@@ -21,7 +21,9 @@ struct Bounds {
     /// @notice 起始票价 (5～50 USDT).
     uint256 minTicketPrice;
     uint256 maxTicketPrice;
-    /// @notice 每轮张数 upper end.
+    /// @notice 每轮张数 (100～1,000,000). The lower end keeps the round count, and with it the floor and the ticket
+    ///         price, which grow by a step per round, within reach of what the tickets cost (review 2026-12-05).
+    uint32 minTicketsPerRound;
     uint32 maxTicketsPerRound;
     /// @notice 票价每轮涨幅 (≤ 20%) and 底价每轮涨幅 (≤ 10%).
     uint16 maxTicketStepBps;
@@ -54,6 +56,7 @@ contract PikaMintConfig {
     uint16 public constant HARD_MAX_POOL_QUOTA_BPS = 3000; // 1%～30% (R23-23, 2026-11-29; was 50%)
     uint256 public constant HARD_MIN_TICKET_PRICE = 5e18;
     uint256 public constant HARD_MAX_TICKET_PRICE = 50e18;
+    uint32 public constant HARD_MIN_TICKETS_PER_ROUND = 100;
     uint32 public constant HARD_MAX_TICKETS_PER_ROUND = 1_000_000;
     uint16 public constant HARD_MAX_TICKET_STEP_BPS = 2000;
     uint16 public constant HARD_MAX_FLOOR_STEP_BPS = 1000;
@@ -112,6 +115,7 @@ contract PikaMintConfig {
             maxPoolQuotaBps: HARD_MAX_POOL_QUOTA_BPS,
             minTicketPrice: HARD_MIN_TICKET_PRICE,
             maxTicketPrice: HARD_MAX_TICKET_PRICE,
+            minTicketsPerRound: HARD_MIN_TICKETS_PER_ROUND,
             maxTicketsPerRound: HARD_MAX_TICKETS_PER_ROUND,
             maxTicketStepBps: HARD_MAX_TICKET_STEP_BPS,
             maxFloorStepBps: HARD_MAX_FLOOR_STEP_BPS,
@@ -172,7 +176,8 @@ contract PikaMintConfig {
                 || b.minPoolQuotaBps < h.minPoolQuotaBps || b.maxPoolQuotaBps > h.maxPoolQuotaBps
                 || b.minPoolQuotaBps > b.maxPoolQuotaBps || b.minTicketPrice < h.minTicketPrice
                 || b.maxTicketPrice > h.maxTicketPrice || b.minTicketPrice > b.maxTicketPrice
-                || b.maxTicketsPerRound == 0 || b.maxTicketsPerRound > h.maxTicketsPerRound
+                || b.minTicketsPerRound < h.minTicketsPerRound || b.maxTicketsPerRound > h.maxTicketsPerRound
+                || b.minTicketsPerRound > b.maxTicketsPerRound
                 || b.maxTicketStepBps > h.maxTicketStepBps || b.maxFloorStepBps > h.maxFloorStepBps
                 || b.minLimitUpBps < h.minLimitUpBps || b.maxLimitUpBps > h.maxLimitUpBps
                 || b.minLimitUpBps > b.maxLimitUpBps || b.maxAlphaBps > h.maxAlphaBps

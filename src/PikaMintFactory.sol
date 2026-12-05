@@ -311,7 +311,9 @@ contract PikaMintFactory is IOpenFourPresetValidator {
         if (s.startTicketPrice < b.minTicketPrice || s.startTicketPrice > b.maxTicketPrice) {
             revert InvalidLaunch("ticket price");
         }
-        if (s.ticketsPerRound == 0 || s.ticketsPerRound > b.maxTicketsPerRound) revert InvalidLaunch("tickets per round");
+        if (s.ticketsPerRound < b.minTicketsPerRound || s.ticketsPerRound > b.maxTicketsPerRound) {
+            revert InvalidLaunch("tickets per round");
+        }
         if (s.ticketPriceStepBps > b.maxTicketStepBps) revert InvalidLaunch("ticket step");
         if (s.floorStepBps > b.maxFloorStepBps) revert InvalidLaunch("floor step");
         if (s.limitUpBps < b.minLimitUpBps || s.limitUpBps > b.maxLimitUpBps) revert InvalidLaunch("limit");
