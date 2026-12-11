@@ -32,7 +32,7 @@ contract VenueContributor {
         external
     {
         IERC20(usdt).approve(address(seed), amount);
-        seed.contribute(amount, deadline, sig);
+        seed.contribute(amount, 0, 10_000, deadline, sig);
     }
 
     function claim(PikaMintSeed seed, address to) external {
@@ -101,13 +101,13 @@ contract PikaMintLaunchForkTest is Test {
         vm.startPrank(a);
         IERC20(USDT).approve(address(seed), type(uint256).max);
         vm.expectRevert(PikaMintSeed.AboveCap.selector);
-        seed.contribute(101e18, until, sig);
+        seed.contribute(101e18, 0, 10_000, until, sig);
         vm.expectRevert(PikaMintSeed.InvalidAmount.selector);
-        seed.contribute(0.5e18, until, sig);
-        seed.contribute(60e18, until, sig);
-        seed.contribute(40e18, until, sig); // up to the 1% cap in two steps
+        seed.contribute(0.5e18, 0, 10_000, until, sig);
+        seed.contribute(60e18, 0, 10_000, until, sig);
+        seed.contribute(40e18, 0, 10_000, until, sig); // up to the 1% cap in two steps
         vm.expectRevert(PikaMintSeed.AboveCap.selector);
-        seed.contribute(1e18, until, sig);
+        seed.contribute(1e18, 0, 10_000, until, sig);
         vm.stopPrank();
         assertEq(seed.contributed(a), 100e18);
         assertEq(seed.contributorCount(), 1);
@@ -116,28 +116,28 @@ contract PikaMintLaunchForkTest is Test {
         vm.startPrank(b);
         IERC20(USDT).approve(address(seed), type(uint256).max);
         vm.expectRevert(PikaMintSeed.InvalidSignature.selector);
-        seed.contribute(10e18, until, sig); // a's signature
+        seed.contribute(10e18, 0, 10_000, until, sig); // a's signature
         bytes memory bSig = _signSeed(seed, b, until);
         vm.expectRevert(PikaMintSeed.InvalidSignature.selector);
-        seed.contribute(10e18, until + 1, bSig); // another deadline than signed
+        seed.contribute(10e18, 0, 10_000, until + 1, bSig); // another deadline than signed
         vm.warp(until + 1);
         vm.expectRevert(PikaMintSeed.Expired.selector);
-        seed.contribute(10e18, until, bSig);
+        seed.contribute(10e18, 0, 10_000, until, bSig);
         vm.stopPrank();
         // Another signer cannot sign for the platform; the platform can change its signer.
         bytes memory forged = _signSeedWith(0xB0B, seed, b, block.timestamp + 1 hours);
         vm.prank(b);
         vm.expectRevert(PikaMintSeed.InvalidSignature.selector);
-        seed.contribute(10e18, block.timestamp + 1 hours, forged);
+        seed.contribute(10e18, 0, 10_000, block.timestamp + 1 hours, forged);
         config.setSigner(vm.addr(0xB0B));
         vm.prank(b);
-        seed.contribute(10e18, block.timestamp + 1 hours, forged);
+        seed.contribute(10e18, 0, 10_000, block.timestamp + 1 hours, forged);
         config.setSigner(vm.addr(signerKey));
         vm.warp(seed.deadline());
         bSig = _signSeed(seed, b, block.timestamp + 1 hours);
         vm.prank(b);
         vm.expectRevert(PikaMintSeed.SeedClosed.selector);
-        seed.contribute(10e18, block.timestamp + 1 hours, bSig);
+        seed.contribute(10e18, 0, 10_000, block.timestamp + 1 hours, bSig);
     }
 
     /// @dev 先到先得 (需求 规则 8): the last contribution takes only what is left of the target; then the seed is full.
@@ -150,7 +150,7 @@ contract PikaMintLaunchForkTest is Test {
         bytes memory sig = _signSeed(seed, y, until);
         vm.startPrank(y);
         IERC20(USDT).approve(address(seed), 100e18);
-        uint256 taken = seed.contribute(100e18, until, sig);
+        uint256 taken = seed.contribute(100e18, 0, 10_000, until, sig);
         vm.stopPrank();
         assertEq(taken, 60e18, "only the 60 left");
         assertEq(IERC20(USDT).balanceOf(y), 40e18, "the rest never left the wallet");
@@ -163,7 +163,7 @@ contract PikaMintLaunchForkTest is Test {
         vm.startPrank(z);
         IERC20(USDT).approve(address(seed), 100e18);
         vm.expectRevert(PikaMintSeed.SeedFull.selector);
-        seed.contribute(10e18, until, sig);
+        seed.contribute(10e18, 0, 10_000, until, sig);
         vm.stopPrank();
     }
 
@@ -345,8 +345,8 @@ contract PikaMintLaunchForkTest is Test {
     /// @dev R28-29: the plain price follows the treasury share (anything else is refused); a raise short of the
     ///      target opens at the threshold and sends the unsold part to 0xdead.
     function test_plainMint_priceFixed_shortRaiseBurnsUnsold() public {
-        assertEq(factory.plainPriceE18(2000), 0.000018e18);
-        assertEq(factory.plainPriceE18(3000), 0.000017e18);
+        assertEq(factory.plainPriceE18(10_000e18, 2000), 0.000018e18);
+        assertEq(factory.plainPriceE18(10_000e18, 3000), 0.000017e18);
         LaunchParams memory p = _plainParams(2000);
         p.openPriceE18 += 1;
         vm.expectRevert(abi.encodeWithSelector(PikaMintFactory.InvalidLaunch.selector, "price"));
@@ -1133,8 +1133,9 @@ contract PikaMintLaunchForkTest is Test {
         PikaMintSeed seed = PikaMintSeed(factory.createLaunch(address(token)));
         assertEq(token.balanceOf(address(seed)), SUPPLY - 0.001e18);
 
-        // At 0.0001 USDT per token (the lowest price) the 1,000-token bound is the tighter one (0.1 USDT).
-        p.openPriceE18 = 1e14;
+        // At 0.0005 USDT per token (the lowest price at a 10,000 USDT target since 需求 3.14) the 1,000-token bound is
+        // the tighter one (0.5 USDT).
+        p.openPriceE18 = 5e14;
         token = _newToken();
         pendingParams = p;
         pendingToken = address(token);
@@ -1352,6 +1353,8 @@ contract PikaMintLaunchForkTest is Test {
 
     function _stairParams() private view returns (LaunchParams memory p) {
         p.treasuryWallet = treasury;
+        p.seedTarget = 10_000e18;
+        p.capPerAddress = 100e18;
         p.openPriceE18 = PRICE;
         p.durationDays = 7;
         p.thresholdBps = 3000;
@@ -1378,7 +1381,7 @@ contract PikaMintLaunchForkTest is Test {
         p = _stairParams();
         p.stair = false;
         p.treasuryBps = treasuryBps;
-        p.openPriceE18 = factory.plainPriceE18(treasuryBps);
+        p.openPriceE18 = factory.plainPriceE18(10_000e18, treasuryBps);
     }
 
     /// @dev What OpenFour does in the creation transaction: Core mints the supply to its vault (this contract here),
@@ -1453,7 +1456,7 @@ contract PikaMintLaunchForkTest is Test {
         bytes memory sig = _signSeed(seed, a, until);
         vm.startPrank(a);
         IERC20(USDT).approve(address(seed), amount);
-        seed.contribute(amount, until, sig);
+        seed.contribute(amount, 0, 10_000, until, sig);
         vm.stopPrank();
     }
 
@@ -1475,7 +1478,7 @@ contract PikaMintLaunchForkTest is Test {
                 address(seed)
             )
         );
-        bytes32 structHash = keccak256(abi.encode(seed.CONTRIBUTE_TYPEHASH(), account, until));
+        bytes32 structHash = keccak256(abi.encode(seed.CONTRIBUTE_TYPEHASH(), account, uint256(0), uint256(10_000), until));
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, keccak256(abi.encodePacked("\x19\x01", domain, structHash)));
         return abi.encodePacked(r, s, v);
     }

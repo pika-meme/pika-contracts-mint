@@ -4,7 +4,7 @@ pragma solidity 0.8.26;
 import { Test } from "forge-std/Test.sol";
 import { Clones } from "@openzeppelin/contracts/proxy/Clones.sol";
 import { PikaMintArgs } from "../src/libraries/PikaMintArgs.sol";
-import { LaunchParams, TaxSplit, StairParams } from "../src/interfaces/IPikaMintLaunch.sol";
+import { LaunchParams, TaxSplit, StairParams, WarmupParams } from "../src/interfaces/IPikaMintLaunch.sol";
 import { PikaMintSeed } from "../src/PikaMintSeed.sol";
 import { PikaStairMint } from "../src/PikaStairMint.sol";
 import { PikaMintTaxSplitter } from "../src/PikaMintTaxSplitter.sol";
@@ -28,6 +28,10 @@ contract ArgsProbe {
 
     function stairParams() external view returns (StairParams memory) {
         return PikaMintArgs.stairParams();
+    }
+
+    function warmup() external view returns (WarmupParams memory) {
+        return PikaMintArgs.warmup();
     }
 
     function field(uint256 offset, uint256 size) external view returns (uint256) {
@@ -81,6 +85,12 @@ contract PikaMintArgsTest is Test {
         assertEq(c.field(PikaMintArgs.P_STAIR_PARAMS + 44, 2), p.stairParams.floorStepBps);
         assertEq(c.field(PikaMintArgs.P_STAIR_PARAMS + 48, 2), p.stairParams.alphaBps);
         assertEq(c.field(PikaMintArgs.P_STAIR_PARAMS + 50, 4), p.stairParams.walletCap);
+        assertEq(abi.encode(c.warmup()), abi.encode(p.warmup));
+        assertEq(c.field(PikaMintArgs.P_SEED_TARGET, 16), p.seedTarget);
+        assertEq(c.field(PikaMintArgs.P_CAP_PER_ADDRESS, 16), p.capPerAddress);
+        assertEq(c.field(PikaMintArgs.P_WARMUP + PikaMintArgs.W_DAYS, 2), p.warmup.warmDays);
+        assertEq(c.field(PikaMintArgs.P_WARMUP + PikaMintArgs.W_BONUS_CAP_X, 1), p.warmup.bonusCapX);
+        assertEq(c.field(PikaMintArgs.P_WARMUP + PikaMintArgs.W_MAX_WEIGHT_BPS, 2), p.warmup.maxWeightBps);
         assertEq(c.tail(8), extra);
     }
 
@@ -114,36 +124,42 @@ contract PikaMintArgsTest is Test {
 contract PikaMintSchemaTest is Test {
     function testFuzz_schemaIsTheWholeLaunchParams(LaunchParams memory p) public {
         ModuleEncodeSchema memory schema = new PikaMintTokenModule(address(this), address(this)).moduleEncodeSchema();
-        string[11] memory names = [
+        string[14] memory names = [
             "treasuryWallet", "openPriceE18", "durationDays", "thresholdBps", "treasuryBps", "buyTaxBps", "sellTaxBps",
-            "taxSplit", "stair", "stairParams", "oversubscribe"
+            "taxSplit", "stair", "stairParams", "oversubscribe", "seedTarget", "capPerAddress", "warmup"
         ];
-        string[11] memory types = [
+        string[14] memory types = [
             "address", "uint256", "uint32", "uint16", "uint16", "uint16", "uint16",
             "(uint16,uint16,uint16,uint16,uint64,bool)", "bool",
-            "(uint32,uint16,uint256,uint32,uint16,uint16,uint16,uint16,uint32)", "bool"
+            "(uint32,uint16,uint256,uint32,uint16,uint16,uint16,uint16,uint32)", "bool", "uint128", "uint128",
+            "(uint16,uint8,uint32,uint32,uint16,uint128,uint8,uint16,uint16)"
         ];
-        assertEq(schema.params.length, 11);
-        for (uint256 i; i < 11; i++) {
+        assertEq(schema.params.length, 14);
+        for (uint256 i; i < 14; i++) {
             assertEq(schema.params[i].name, names[i]);
             assertEq(schema.params[i].abiType, types[i]);
         }
         // The flat encoding of those eleven values, typed as the schema says.
-        bytes memory flat = abi.encode(
-            p.treasuryWallet,
-            p.openPriceE18,
-            p.durationDays,
-            p.thresholdBps,
-            p.treasuryBps,
-            p.buyTaxBps,
+        // (All static: two flat encodings concatenated are one.)
+        bytes memory flat = bytes.concat(
+            abi.encode(p.treasuryWallet, p.openPriceE18, p.durationDays, p.thresholdBps, p.treasuryBps, p.buyTaxBps),
+            _rest(p)
+        );
+        assertEq(flat, abi.encode(p));
+        assertEq(abi.encode(this.decode(flat)), abi.encode(p));
+    }
+
+    function _rest(LaunchParams memory p) private pure returns (bytes memory) {
+        return abi.encode(
             p.sellTaxBps,
             p.taxSplit,
             p.stair,
             p.stairParams,
-            p.oversubscribe
+            p.oversubscribe,
+            p.seedTarget,
+            p.capPerAddress,
+            p.warmup
         );
-        assertEq(flat, abi.encode(p));
-        assertEq(abi.encode(this.decode(flat)), abi.encode(p));
     }
 
     function decode(bytes calldata encoded) external pure returns (LaunchParams memory) {

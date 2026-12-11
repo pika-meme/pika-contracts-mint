@@ -214,7 +214,7 @@ contract DeployPikaMintMainnetForkTest is Test {
     function _launchPlain(DeployPikaMintMainnet.Deployment memory d) private {
         LaunchParams memory plain = _stairParams();
         plain.stair = false;
-        plain.openPriceE18 = d.factory.plainPriceE18(plain.treasuryBps);
+        plain.openPriceE18 = d.factory.plainPriceE18(10_000e18, plain.treasuryBps);
         address plainToken = _create(plain, bytes32(uint256(7)));
         PikaMintSeed plainSeed = PikaMintSeed(d.factory.seedOf(plainToken));
         _fill(plainSeed, "p");
@@ -259,6 +259,8 @@ contract DeployPikaMintMainnetForkTest is Test {
 
     function _stairParams() private view returns (LaunchParams memory p) {
         p.treasuryWallet = treasury;
+        p.seedTarget = 10_000e18;
+        p.capPerAddress = 100e18;
         p.openPriceE18 = 1e15;
         p.durationDays = 7;
         p.thresholdBps = 3000;
@@ -325,7 +327,7 @@ contract DeployPikaMintMainnetForkTest is Test {
             bytes memory permit = _seedPermit(seed, a, until);
             vm.startPrank(a);
             IERC20(USDT).approve(address(seed), 100e18);
-            seed.contribute(100e18, until, permit);
+            seed.contribute(100e18, 0, 10_000, until, permit);
             vm.stopPrank();
         }
     }
@@ -350,7 +352,7 @@ contract DeployPikaMintMainnetForkTest is Test {
     }
 
     function _seedPermit(PikaMintSeed seed, address account, uint256 until) private view returns (bytes memory) {
-        bytes32 structHash = keccak256(abi.encode(seed.CONTRIBUTE_TYPEHASH(), account, until));
+        bytes32 structHash = keccak256(abi.encode(seed.CONTRIBUTE_TYPEHASH(), account, uint256(0), uint256(10_000), until));
         return _signTyped("PikaMintSeed", address(seed), structHash);
     }
 

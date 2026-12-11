@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.26;
 
-import { LaunchParams, TaxSplit, StairParams } from "../interfaces/IPikaMintLaunch.sol";
+import { LaunchParams, TaxSplit, StairParams, WarmupParams } from "../interfaces/IPikaMintLaunch.sol";
 
 /// @notice The fixed settings of a Mint launch's seed, ticket Mint and tax splitter clones, kept in the clone's code
 ///         instead of its storage (OpenZeppelin `Clones.cloneWithImmutableArgs`: the arguments follow the 45-byte
@@ -20,7 +20,7 @@ library PikaMintArgs {
     uint256 internal constant TOKEN = 20;
     uint256 internal constant QUOTE = 40;
     uint256 internal constant PARAMS = 60;
-    uint256 internal constant PARAMS_LENGTH = 137;
+    uint256 internal constant PARAMS_LENGTH = 203;
     /// @dev Where each contract's own arguments start.
     uint256 internal constant TAIL = PARAMS + PARAMS_LENGTH;
 
@@ -36,11 +36,19 @@ library PikaMintArgs {
     uint256 internal constant P_STAIR = 81;
     uint256 internal constant P_STAIR_PARAMS = 82;
     uint256 internal constant P_OVERSUBSCRIBE = 136;
+    uint256 internal constant P_SEED_TARGET = 137;
+    uint256 internal constant P_CAP_PER_ADDRESS = 153;
+    uint256 internal constant P_WARMUP = 169;
+    // Offsets in the packed warm-up (34 bytes).
+    uint256 internal constant W_DAYS = 0;
+    uint256 internal constant W_BONUS_CAP_X = 29;
+    uint256 internal constant W_MAX_WEIGHT_BPS = 32;
 
-    /// @notice The launch's parameters packed in field order, every field at its own width (137 bytes).
+    /// @notice The launch's parameters packed in field order, every field at its own width (203 bytes).
     function pack(LaunchParams memory p) internal pure returns (bytes memory) {
         TaxSplit memory t = p.taxSplit;
         StairParams memory s = p.stairParams;
+        WarmupParams memory w = p.warmup;
         return bytes.concat(
             abi.encodePacked(
                 p.treasuryWallet, p.openPriceE18, p.durationDays, p.thresholdBps, p.treasuryBps, p.buyTaxBps, p.sellTaxBps
@@ -49,7 +57,9 @@ library PikaMintArgs {
                 t.dividendBps, t.burnBps, t.liquidityBps, t.projectBps, t.minHoldingTokens, t.dividendInToken, p.stair
             ),
             abi.encodePacked(s.baseTickets, s.poolQuotaBps, s.startTicketPrice, s.ticketsPerRound, s.ticketPriceStepBps),
-            abi.encodePacked(s.floorStepBps, s.limitUpBps, s.alphaBps, s.walletCap, p.oversubscribe)
+            abi.encodePacked(s.floorStepBps, s.limitUpBps, s.alphaBps, s.walletCap, p.oversubscribe),
+            abi.encodePacked(p.seedTarget, p.capPerAddress, w.warmDays, w.levels, w.directPoints, w.indirectPoints),
+            abi.encodePacked(w.jitterBps, w.pointValue, w.bonusCapX, w.inviteeBps, w.maxWeightBps)
         );
     }
 
@@ -125,6 +135,20 @@ library PikaMintArgs {
         s.walletCap = uint32(_at(b, 50, 4));
     }
 
+    /// @notice The launch's warm-up.
+    function warmup() internal view returns (WarmupParams memory w) {
+        bytes memory b = _copy(PARAMS + P_WARMUP, 34);
+        w.warmDays = uint16(_at(b, 0, 2));
+        w.levels = uint8(_at(b, 2, 1));
+        w.directPoints = uint32(_at(b, 3, 4));
+        w.indirectPoints = uint32(_at(b, 7, 4));
+        w.jitterBps = uint16(_at(b, 11, 2));
+        w.pointValue = uint128(_at(b, 13, 16));
+        w.bonusCapX = uint8(_at(b, 29, 1));
+        w.inviteeBps = uint16(_at(b, 30, 2));
+        w.maxWeightBps = uint16(_at(b, 32, 2));
+    }
+
     /// @notice The launch's parameters, as `pack` wrote them.
     function params() internal view returns (LaunchParams memory p) {
         bytes memory b = _copy(PARAMS, PARAMS_LENGTH);
@@ -139,6 +163,9 @@ library PikaMintArgs {
         p.stair = _at(b, P_STAIR, 1) != 0;
         p.stairParams = stairParams();
         p.oversubscribe = _at(b, P_OVERSUBSCRIBE, 1) != 0;
+        p.seedTarget = uint128(_at(b, P_SEED_TARGET, 16));
+        p.capPerAddress = uint128(_at(b, P_CAP_PER_ADDRESS, 16));
+        p.warmup = warmup();
     }
 
     function _copy(uint256 offset, uint256 size) private view returns (bytes memory b) {

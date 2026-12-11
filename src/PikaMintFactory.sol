@@ -15,7 +15,7 @@ import { PikaMintToken } from "./PikaMintToken.sol";
 import { PikaMintSeed } from "./PikaMintSeed.sol";
 import { PikaStairMint } from "./PikaStairMint.sol";
 import { PikaMintTaxSplitter } from "./PikaMintTaxSplitter.sol";
-import { LaunchParams, StairParams, TaxSplit } from "./interfaces/IPikaMintLaunch.sol";
+import { LaunchParams, StairParams, TaxSplit, WarmupParams } from "./interfaces/IPikaMintLaunch.sol";
 
 /// @notice The hub of the Mint mode (design §3, §14): the Mint preset's validator on OpenFour, receives each launch's
 ///         supply from its migration (in the token's creation transaction) and creates its seed contract; at the
@@ -50,8 +50,19 @@ contract PikaMintFactory is IOpenFourPresetValidator {
     ///         2026-11-28, H-1). The creation buy must be sized to the open price (0.000000001 USDT buys 0.00031
     ///         tokens: 0.31 USDT at the highest price).
     uint256 public constant MAX_CREATION_VALUE = 1e18;
-    /// @notice The seed target (`PikaMintSeed.TARGET`): a plain Mint's price is fixed from it (R28-29).
-    uint256 public constant SEED_TARGET = 10_000e18;
+    /// @notice 种子期目标 range (需求 3.14 第一节): a plain Mint's price is fixed from the target (R28-29), and the
+    ///         ticket defaults scale with target ÷ `TARGET_UNIT`.
+    uint256 public constant MIN_SEED_TARGET = 1_000e18;
+    uint256 public constant MAX_SEED_TARGET = 1_000_000e18;
+    uint256 public constant TARGET_UNIT = 10_000e18;
+    /// @notice 每地址基础认购上限: 10 USDT ～ target × 5%.
+    uint256 public constant MIN_CAP_PER_ADDRESS = 10e18;
+    uint256 public constant MAX_CAP_BPS = 500;
+    /// @notice 登阶门票开池价 at least half the default target ÷ 10M (需求 3.14 第一节): target ÷ 20M per token.
+    uint256 public constant MIN_OPEN_PRICE_DIVISOR = 20_000_000;
+    /// @notice 预热天数 at most 90; a creator's next warm-up waits this long after it cancels one (需求 3.14 第七节).
+    uint256 public constant MAX_WARM_DAYS = 90;
+    uint256 public constant CANCEL_COOLDOWN = 7 days;
     /// @notice 分红最低持仓 at most 10% of the supply, in whole tokens (Pika's dividend app rule).
     uint256 public constant MAX_MIN_HOLDING_TOKENS = 100_000_000;
 
@@ -76,6 +87,11 @@ contract PikaMintFactory is IOpenFourPresetValidator {
     mapping(address token => address) public seedOf;
     mapping(address token => address) public stairOf;
     mapping(address token => address) public splitterOf;
+    /// @notice A creator's warm-up in progress ends (its seed starts) then: until then it may not create another
+    ///         launch with a warm-up (需求 3.14 第七节: 同一钱包同时最多 1 个预热中项目). Cleared by a cancel.
+    mapping(address creator => uint64) public warmingUntil;
+    /// @notice After a cancel, a creator's next launch with a warm-up waits until then.
+    mapping(address creator => uint64) public warmBlockedUntil;
 
     error Unauthorized();
     error InvalidLaunch(string reason);
@@ -83,7 +99,10 @@ contract PikaMintFactory is IOpenFourPresetValidator {
     error AlreadyLaunched();
 
     event TokenImplementationBound(address implementation);
-    event LaunchCreated(address indexed token, address indexed seed, LaunchParams params);
+    event LaunchCreated(
+        address indexed token, address indexed seed, LaunchParams params, uint64 seedStart, uint64 deadline
+    );
+    event WarmupCancelled(address indexed token, address indexed creator, uint64 blockedUntil);
     event CreationDust(address indexed token, address indexed to, uint256 amount);
     event MarketOpened(
         address indexed token, address indexed seed, address indexed stair, address splitter, address pair, uint64 guardUntil
@@ -180,9 +199,21 @@ contract PikaMintFactory is IOpenFourPresetValidator {
             revert InvalidLaunch("creation tokens");
         }
         _claimPair(token);
-        uint64 deadline = uint64(block.timestamp + uint256(p.durationDays) * 1 days);
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint64 seedStart = uint64(block.timestamp);
+        if (p.warmup.warmDays != 0) {
+            // The seed starts on the hour (Singapore time's hours are UTC's) after the warm-up's days.
+            uint256 end = block.timestamp + uint256(p.warmup.warmDays) * 1 days;
+            // forge-lint: disable-next-line(unsafe-typecast)
+            seedStart = uint64((end + 1 hours - 1) / 1 hours * 1 hours);
+            address creator = r.creator;
+            if (block.timestamp < warmingUntil[creator] || block.timestamp < warmBlockedUntil[creator]) {
+                revert InvalidLaunch("warm-up");
+            }
+            warmingUntil[creator] = seedStart;
+        }
         seed = Clones.cloneWithImmutableArgs(
-            seedImplementation, PikaMintArgs.encode(address(this), token, quote, p, abi.encodePacked(deadline))
+            seedImplementation, PikaMintArgs.encode(address(this), token, quote, p, abi.encodePacked(seedStart, r.creator))
         );
         seedOf[token] = seed;
         PikaMintSeed(seed).initialize();
@@ -193,7 +224,19 @@ contract PikaMintFactory is IOpenFourPresetValidator {
             IERC20(quote).safeTransfer(to, dust);
             emit CreationDust(token, to, dust);
         }
-        emit LaunchCreated(token, seed, p);
+        emit LaunchCreated(token, seed, p, seedStart, PikaMintSeed(seed).deadline());
+    }
+
+    /// @notice A launch's seed reports its creator cancelled it during the warm-up: the creator may warm up another
+    ///         launch only after `CANCEL_COOLDOWN`.
+    function noteCancelled(address token) external {
+        if (msg.sender != seedOf[token] || msg.sender == address(0)) revert Unauthorized();
+        address creator = PikaMintSeed(msg.sender).creator();
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint64 until = uint64(block.timestamp + CANCEL_COOLDOWN);
+        if (warmingUntil[creator] == PikaMintSeed(msg.sender).seedStart()) warmingUntil[creator] = 0;
+        warmBlockedUntil[creator] = until;
+        emit WarmupCancelled(token, creator, until);
     }
 
     /// @dev The launch's PancakeSwap pair is created here, in the token's creation transaction, and must be empty.
@@ -275,21 +318,29 @@ contract PikaMintFactory is IOpenFourPresetValidator {
         _validate(p);
     }
 
-    /// @notice A plain Mint's price (R28-29, 2026-12-04): fixed by its treasury share so that a full raise hands out
-    ///         the whole 1B supply — the contributors' tokens (target ÷ price) plus the pool's ((1 − treasury share) ×
-    ///         target ÷ price) — i.e. 10,000 × (2 − treasury share) ÷ 1B USDT per token (0.000018 at 20%).
-    function plainPriceE18(uint256 treasuryBps) public pure returns (uint256) {
-        return SEED_TARGET * (20_000 - treasuryBps) / 10_000 * 1e18 / SUPPLY;
+    /// @notice A plain Mint's price (R28-29, 2026-12-04; 需求 3.14): fixed by its target and treasury share so that a
+    ///         full raise hands out the whole 1B supply — the contributors' tokens (target ÷ price) plus the pool's
+    ///         ((1 − treasury share) × target ÷ price) — i.e. target × (2 − treasury share) ÷ 1B USDT per token
+    ///         (0.000018 at 10,000 and 20%).
+    function plainPriceE18(uint256 seedTarget, uint256 treasuryBps) public pure returns (uint256) {
+        return seedTarget * (20_000 - treasuryBps) / 10_000 * 1e18 / SUPPLY;
     }
 
     function _validate(LaunchParams memory p) private view {
         Bounds memory b = config.bounds();
+        uint256 target = p.seedTarget;
+        if (target < MIN_SEED_TARGET || target > MAX_SEED_TARGET) revert InvalidLaunch("target");
+        if (p.capPerAddress < MIN_CAP_PER_ADDRESS || p.capPerAddress > target * MAX_CAP_BPS / 10_000) {
+            revert InvalidLaunch("cap");
+        }
+        _validateWarmup(p.warmup, target);
         if (p.treasuryWallet == address(0)) revert InvalidLaunch("treasury wallet");
         if (p.treasuryBps > b.maxTreasuryBps) revert InvalidLaunch("treasury");
         if (
             p.stair
                 ? p.openPriceE18 < b.minOpenPriceE18 || p.openPriceE18 > b.maxOpenPriceE18
-                : p.openPriceE18 != plainPriceE18(p.treasuryBps)
+                    || p.openPriceE18 < target / MIN_OPEN_PRICE_DIVISOR
+                : p.openPriceE18 != plainPriceE18(target, p.treasuryBps)
         ) revert InvalidLaunch("price");
         if (p.durationDays != 3 && p.durationDays != 5 && p.durationDays != 7 && p.durationDays != 14) {
             revert InvalidLaunch("duration");
@@ -306,12 +357,15 @@ contract PikaMintFactory is IOpenFourPresetValidator {
         if (t.minHoldingTokens > MAX_MIN_HOLDING_TOKENS) revert InvalidLaunch("min holding");
         if (!p.stair) return;
         StairParams memory s = p.stairParams;
-        if (s.baseTickets > b.maxBaseTickets || s.baseTickets % 10 != 0) revert InvalidLaunch("base tickets");
+        // 基础票量 and 每轮张数 scale with target ÷ 10,000 (需求 3.14 第一节); the lower end of the round size never
+        // drops below the config's (review 2026-12-05: a round too small lets the floor run away).
+        if (s.baseTickets > uint256(b.maxBaseTickets) * target / TARGET_UNIT) revert InvalidLaunch("base tickets");
         if (s.poolQuotaBps < b.minPoolQuotaBps || s.poolQuotaBps > b.maxPoolQuotaBps) revert InvalidLaunch("pool quota");
         if (s.startTicketPrice < b.minTicketPrice || s.startTicketPrice > b.maxTicketPrice) {
             revert InvalidLaunch("ticket price");
         }
-        if (s.ticketsPerRound < b.minTicketsPerRound || s.ticketsPerRound > b.maxTicketsPerRound) {
+        uint256 minRound = target > TARGET_UNIT ? uint256(b.minTicketsPerRound) * target / TARGET_UNIT : b.minTicketsPerRound;
+        if (s.ticketsPerRound < minRound || s.ticketsPerRound > uint256(b.maxTicketsPerRound) * target / TARGET_UNIT) {
             revert InvalidLaunch("tickets per round");
         }
         if (s.ticketPriceStepBps > b.maxTicketStepBps) revert InvalidLaunch("ticket step");
@@ -321,5 +375,23 @@ contract PikaMintFactory is IOpenFourPresetValidator {
         if (s.walletCap < b.minWalletCap || s.walletCap > b.maxWalletCap || s.walletCap % 10 != 0) {
             revert InvalidLaunch("wallet cap");
         }
+    }
+
+    /// @dev 预热期 (需求 3.14 第二节): none (every field zero), or 1～90 days with the requirement's ranges.
+    function _validateWarmup(WarmupParams memory w, uint256 target) private pure {
+        if (w.warmDays == 0) {
+            if (
+                w.levels != 0 || w.directPoints != 0 || w.indirectPoints != 0 || w.jitterBps != 0 || w.pointValue != 0
+                    || w.bonusCapX != 0 || w.inviteeBps != 0 || w.maxWeightBps != 0
+            ) revert InvalidLaunch("warm-up");
+            return;
+        }
+        if (
+            w.warmDays > MAX_WARM_DAYS || (w.levels != 1 && w.levels != 2) || w.directPoints < 100
+                || w.directPoints > 10_000 || w.indirectPoints > w.directPoints || (w.levels == 1 && w.indirectPoints != 0)
+                || w.jitterBps > 2000 || w.pointValue < target / 10_000_000 || w.pointValue > target * 2 / 100_000
+                || w.bonusCapX < 1 || w.bonusCapX > 10 || w.inviteeBps > 10_000 || w.maxWeightBps < 10_000
+                || w.maxWeightBps > 20_000
+        ) revert InvalidLaunch("warm-up");
     }
 }

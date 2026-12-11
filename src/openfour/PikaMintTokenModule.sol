@@ -71,7 +71,7 @@ contract PikaMintTokenModule is PikaMintModuleBase, IOpenFourTokenModule, IOpenF
     /// @notice `tokenParams` is `abi.encode(LaunchParams)` (all fields static, so a flat encoding of these fields in
     ///         this order is the same bytes). Ranges are the Mint factory's (需求 3.11.1 参数总表).
     function moduleEncodeSchema() external pure returns (ModuleEncodeSchema memory) {
-        ParamDescriptor[] memory p = new ParamDescriptor[](11);
+        ParamDescriptor[] memory p = new ParamDescriptor[](14);
         p[0] = ParamDescriptor("treasuryWallet", "address", 0, false, "Treasury wallet", "", "Receives 80% of the treasury share and the project tax share", "", "");
         p[1] = ParamDescriptor(
             "openPriceE18", "uint256", 18, false, "Open price (USDT per token)", "0.001", "", "0.0001", "1000"
@@ -111,7 +111,22 @@ contract PikaMintTokenModule is PikaMintModuleBase, IOpenFourTokenModule, IOpenF
             false,
             "Allow oversubscription",
             "false",
-            "false: first come, first served; true: no total cap, filled pro rata at the deadline",
+            "false: first come, first served; true: no total cap, filled pro rata (weighted by warm-up points) at the deadline",
+            "",
+            ""
+        );
+        p[11] = ParamDescriptor("seedTarget", "uint128", 18, false, "Seed target (USDT)", "10000", "", "1000", "1000000");
+        p[12] = ParamDescriptor(
+            "capPerAddress", "uint128", 18, false, "Base cap per address (USDT)", "100", "at most 5% of the target", "10", ""
+        );
+        p[13] = ParamDescriptor(
+            "warmup",
+            "(uint16,uint8,uint32,uint32,uint16,uint128,uint8,uint16,uint16)",
+            0,
+            false,
+            "Warm-up",
+            "(0,0,0,0,0,0,0,0,0)",
+            "days (0 none, 1-90), levels, direct points, indirect points, jitter bps, USDT wei per point, bonus cap x, invitee bps, max weight bps",
             "",
             ""
         );

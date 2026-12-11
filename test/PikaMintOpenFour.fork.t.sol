@@ -157,7 +157,7 @@ contract PikaMintOpenFourForkTest is Test {
             bytes memory permit = _seedPermit(seed, a, block.timestamp + 1 hours);
             vm.startPrank(a);
             IERC20(USDT).approve(address(seed), 100e18);
-            seed.contribute(100e18, block.timestamp + 1 hours, permit);
+            seed.contribute(100e18, 0, 10_000, block.timestamp + 1 hours, permit);
             vm.stopPrank();
         }
         seed.open();
@@ -278,6 +278,8 @@ contract PikaMintOpenFourForkTest is Test {
 
     function _params() private view returns (LaunchParams memory p) {
         p.treasuryWallet = treasury;
+        p.seedTarget = 10_000e18;
+        p.capPerAddress = 100e18;
         p.openPriceE18 = 1e15;
         p.durationDays = 7;
         p.thresholdBps = 3000;
@@ -368,7 +370,7 @@ contract PikaMintOpenFourForkTest is Test {
                 address(seed)
             )
         );
-        bytes32 structHash = keccak256(abi.encode(seed.CONTRIBUTE_TYPEHASH(), account, until));
+        bytes32 structHash = keccak256(abi.encode(seed.CONTRIBUTE_TYPEHASH(), account, uint256(0), uint256(10_000), until));
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(quotaKey, keccak256(abi.encodePacked("\x19\x01", domain, structHash)));
         return abi.encodePacked(r, s, v);
     }

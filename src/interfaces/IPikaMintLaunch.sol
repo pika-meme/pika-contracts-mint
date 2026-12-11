@@ -39,6 +39,32 @@ struct TaxSplit {
     bool dividendInToken;
 }
 
+/// @notice 预热期 (需求 3.14 第二节, V3.0.11 R3): an optional phase before the seed in which nobody can contribute;
+///         people register, invite and earn 募集积分 off-chain (the platform server), and their points become a higher
+///         personal cap (and, with 允许超募, a heavier weight at the fill) in the seed. Every field but `warmDays` is the
+///         launch's rule for the server, fixed here at creation; the seed contract itself only bounds what the
+///         server may sign with them (the cap by `bonusCapX`, the weight by `maxWeightBps`). All zero without a
+///         warm-up.
+struct WarmupParams {
+    /// @notice 预热天数 (1～90; 0: no warm-up). The seed starts at creation + this many days, rounded up to the hour.
+    uint16 warmDays;
+    /// @notice 邀请层级: 1 or 2.
+    uint8 levels;
+    /// @notice 直接邀请积分 per verified invitee (100～10,000) and 间接邀请积分 (0～direct; 0 with one level).
+    uint32 directPoints;
+    uint32 indirectPoints;
+    /// @notice 随机浮动 of each invite's points (0～20%).
+    uint16 jitterBps;
+    /// @notice 积分换算: quote (wei) of extra cap per point, target ÷ 10,000 × 0.001～0.2 USDT.
+    uint128 pointValue;
+    /// @notice 加成上限: the extra cap is at most the base cap × this (1～10).
+    uint8 bonusCapX;
+    /// @notice 受邀积分: an invitee's one-time share of its inviter's points for it (0～100%).
+    uint16 inviteeBps;
+    /// @notice 超募最大权重 (1～2×, in bps of 1×): a full bonus's weight at an oversubscribed fill.
+    uint16 maxWeightBps;
+}
+
 /// @notice A Mint launch's parameters, fixed at creation.
 struct LaunchParams {
     /// @notice 发起人指定钱包: receives the treasury share's 80% in quote, at the opening and with every ticket.
@@ -61,6 +87,12 @@ struct LaunchParams {
     StairParams stairParams;
     /// @notice 募集方式 (需求 3.11.1 规则 8, 2026-11-27): false = 先到先得 (the target's last contribution is filled
     ///         partly, the seed can open as soon as it is full); true = 允许超募 (contributions until the deadline
-    ///         with no total cap, each filled at target ÷ total when oversubscribed, the rest refunded).
+    ///         with no total cap, each filled at target ÷ total when oversubscribed, the rest refunded; with a warm-up
+    ///         the fill is weighted by each contributor's points: 需求 3.14 第三节 4).
     bool oversubscribe;
+    /// @notice 种子期目标 (需求 3.14 第一节: 1,000～1,000,000 USDT; 10,000 before V3.0.11 R3).
+    uint128 seedTarget;
+    /// @notice 每地址基础认购上限: 10 USDT ～ target × 5% (the target's 1% before).
+    uint128 capPerAddress;
+    WarmupParams warmup;
 }

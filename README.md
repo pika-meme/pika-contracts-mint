@@ -45,17 +45,24 @@ has allowed the preset id (`PikaMintConfig.setPreset`), the factory refuses ever
 1. **Creation.** OpenFour Core creates and initializes the token. The token module keeps the launch parameters. The
    dust buy triggers the migration in the same transaction: the migrate module hands the whole supply of 1,000,000,000
    tokens to the factory, which clones the launch's seed contract.
-2. **Seed sale (`PikaMintSeed`).** A fixed-price sale with a 10,000 USDT target and at most 100 USDT per address. Each
-   contribution needs the platform server's EIP-712 signature for the contributor. The sale is first come, first
-   served, with the last contribution partly filled. Optionally it is oversubscribed: contributions are accepted until
-   the deadline and everyone is filled pro rata. If the threshold (at least 30%) is missed by the deadline, or the pool
-   is not opened within the grace period, every contributor gets their USDT back in full.
+2. **Seed sale (`PikaMintSeed`).** A fixed-price sale with the launch's target (1,000 to 1,000,000 USDT) and base cap
+   per address (10 USDT to 5% of the target). Each contribution needs the platform server's EIP-712 signature for the
+   contributor, which also carries a cap and a weight; the contract clamps both (cap between the base and
+   min(base × (1 + bonusCapX), 10% of the target), weight between 1× and the launch's maximum, in 1% steps) and applies
+   them only to a launch with a warm-up. The sale is first come, first served, with the last contribution partly filled.
+   Optionally it is oversubscribed: contributions are accepted until the deadline and everyone is filled by weight
+   (water-filling: `allocation()`; pro rata when everyone weighs 1×). If the threshold (at least 30%) is missed by the
+   deadline, or the pool is not opened within the grace period, every contributor gets their USDT back in full.
+   - **Warm-up (optional, 1 to 90 days).** The seed starts on the hour after it (`seedStart()`); nobody can
+     contribute before. During it the server collects registrations and invitations; the points become each
+     account's signed cap and weight. The creator may `cancel()` before the start: the supply is burned and the
+     creator cannot start another warm-up for 7 days. One warm-up per creator at a time.
 3. **Opening.** Anyone can open once the sale is due. Of the filled USDT, the treasury share is paid out: 80% to the
    launch's wallet and 20% to the platform. The rest goes into the PancakeSwap V2 pair with tokens at the open price,
    and the LP tokens go to `0xdead`. The pair must be empty, and before the opening the token moves only to or from
    the launch's own accounts, so nobody can front-run the pool. Contributors' tokens are pushed in batches or claimed. The rest of the supply:
    - **Plain Mint:** goes to `0xdead`. The price is fixed by the treasury share,
-     10,000 × (2 − share) ÷ 1,000,000,000 USDT, so a full raise hands out the whole supply.
+     target × (2 − share) ÷ 1,000,000,000 USDT, so a full raise hands out the whole supply.
    - **登阶门票 (stair Mint):** is burned and recorded as the Mint contract's minting allowance on the token
      (`mintable()`).
 4. **登阶门票 (`PikaStairMint`), days 1–360.**
@@ -138,7 +145,7 @@ forge build
 RPC_URL=<bsc mainnet rpc> forge test
 ```
 
-Without `RPC_URL` the fork tests are skipped. `PIKA_FORK_BLOCK` pins the fork block. 96 tests, all passing at the
+Without `RPC_URL` the fork tests are skipped. `PIKA_FORK_BLOCK` pins the fork block. 108 tests, all passing at the
 tagged commit:
 
 | Test | What it covers |
@@ -147,12 +154,25 @@ tagged commit:
 | `PikaMintOpenFour.fork.t.sol` | Creation through the real OpenFour Core on a mainnet fork: address ending 6666, migration in the creation transaction, validator refusals, oversized or missing creation buys, only the recorded migrate module creating a launch. |
 | `PikaMintLaunch.fork.t.sol` | Seed sale (signatures, caps, first come first served, oversubscription, refunds), opening, 登阶门票 Mint rules, rounds, expiry, tax settlement and dividends. |
 | `PikaMintMarket.fork.t.sol` | Market rules against the real PancakeSwap V2: buys, sales, liquidity, price limit, refused flash swaps and foreign venues, tax and fee. |
+| `PikaMintWarmup.fork.t.sol` | The launch's target and base cap, the warm-up (start on the hour, signed cap, one at a time, cancel and cooldown) and the weighted oversubscribed fill (examples and a fuzz test of its sum). |
 | `PikaMintOrdersLiquidity.fork.t.sol` | Limit orders (fill at or better than the limit, cancel, expiry refunds) and untaxed liquidity. |
 | `DeployPikaMintMainnet.fork.t.sol` | The mainnet deployment script: pre-flight refusals, deployment checks, registration as Four.meme would do it, the Safe allowing the preset, then a 登阶门票 and a plain Mint created through the real Core, opened and traded. |
 | `probe/V2Mechanics.fork.t.sol` | PancakeSwap V2 mechanics the market relies on. |
 
 ## Versions
 
+- **`v1.3.0`** (2026-12-11), a configurable seed sale with an optional warm-up:
+  - `LaunchParams` gains `seedTarget`, `capPerAddress` and `WarmupParams warmup` at the end (`abi.encode` is 35 words;
+    the token module's schema lists 14 fields). The factory checks the target (1,000–1,000,000 USDT), the base cap
+    (10 USDT–5% of the target), a plain Mint's price `plainPriceE18(seedTarget, treasuryBps)`, a 登阶门票 open price
+    of at least target ÷ 20,000,000, the ticket defaults scaled by target ÷ 10,000, and the warm-up's ranges.
+  - `PikaMintSeed.contribute(amount, cap, weightBps, deadline, signature)` signs
+    `Contribute(address account,uint256 cap,uint256 weightBps,uint256 deadline)`. An oversubscribed raise is filled by
+    weight (`allocation()`, stored at the opening with `Allocated(fillNum, fillDen)`). `cancel()` during the warm-up
+    (`Status.Cancelled`). `Contributed` carries the weight. `LaunchCreated` carries `seedStart` and `deadline`;
+    the factory has `warmingUntil`, `warmBlockedUntil` and `WarmupCancelled`.
+  - Of the three contracts registered with OpenFour, `PikaMintTokenModule` changes (the schema);
+    `PikaMintToken` and `PikaMintMigrateModule` build to the same bytecode as `v1.2.0`.
 - **`v1.2.0`** (2026-12-05), after a further review of the Mint contracts:
   - `PikaStairMint.mint` takes `maxCost`, after `signature`:
     `mint(tickets, maxTickets, inviter, signature, maxCost, minTokensOut, deadline)`. A payment above it reverts with

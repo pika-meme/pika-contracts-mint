@@ -36,13 +36,14 @@
 1. **创建。** OpenFour Core 创建并初始化代币，代币模块保存发行参数。技术性首购在同一笔交易里触发迁移：迁移模块把全部 10 亿枚交给工厂，工厂克隆出这个项目的种子期合约。
 
 2. **种子期（`PikaMintSeed`）。**
-   - 定价认购，目标 10,000 USDT，每个地址最多 100 USDT。
-   - 每笔认购都要平台服务端给认购人的 EIP-712 签名。
-   - 先到先得，最后一笔部分成交。项目也可以选择允许超募：截止前一直接受认购，按比例成交，多的退回。
+   - 定价认购，目标由项目设定（1,000～1,000,000 USDT），每个地址的基础上限 10 USDT～目标的 5%。
+   - 每笔认购都要平台服务端给认购人的 EIP-712 签名，签名里还带上限和权重；合约把上限夹在基础和 min(基础 × (1 + 加成倍数), 目标的 10%) 之间、权重夹在 1× 和项目的最大权重之间（1% 一档），只对有预热期的项目生效。
+   - 先到先得，最后一笔部分成交。项目也可以选择允许超募：截止前一直接受认购，按权重成交（注水分配 `allocation()`；所有人 1× 时就是按比例），多的退回。
    - 截止时没达到门槛（至少 30%），或截止后宽限期内没开池，每个认购人全额退回 USDT。
+   - **预热期（可选，1～90 天）：** 种子期从之后的整点开始（`seedStart()`），之前不能认购；预热期里服务端收报名和邀请，积分换成每个地址签名的上限和权重。发起人可以在开始前 `cancel()`：销毁全部供应，7 天内不能再开预热；同一个发起人同时只能有一个预热中的项目。
 
 3. **开池。** 到期后任何人都能开池。成交的 USDT 先付国库份额，项目钱包 80%、平台 20%；其余按开池价配上代币加进 PancakeSwap V2 交易对，LP 给 `0xdead`。开池只接受空的交易对，开池前代币只能在项目自己的账户之间转，所以没人能抢先建池。认购人的代币分批推送，也可以自己领取。剩下的供应：
-   - **普通铸造：** 进 `0xdead`。价格由国库份额唯一确定，10,000 ×（2 − 份额）÷ 10 亿 USDT / 枚，收满时 10 亿全部分出。
+   - **普通铸造：** 进 `0xdead`。价格由目标和国库份额唯一确定，目标 ×（2 − 份额）÷ 10 亿 USDT / 枚，收满时 10 亿全部分出。
    - **登阶门票：** 销毁，记成门票合约在代币上的铸币额度（`mintable()`）。
 
 4. **登阶门票（`PikaStairMint`），第 1～360 天。**
@@ -104,7 +105,7 @@ forge build
 RPC_URL=<bsc mainnet rpc> forge test
 ```
 
-没有 `RPC_URL` 时分叉测试会跳过，`PIKA_FORK_BLOCK` 可以固定分叉块。一共 96 项，在打 tag 的提交上全部通过：
+没有 `RPC_URL` 时分叉测试会跳过，`PIKA_FORK_BLOCK` 可以固定分叉块。一共 108 项，在打 tag 的提交上全部通过：
 
 | 测试 | 覆盖 |
 | --- | --- |
@@ -112,12 +113,17 @@ RPC_URL=<bsc mainnet rpc> forge test
 | `PikaMintOpenFour.fork.t.sol` | 在主网分叉上经真实的 OpenFour Core 创建：尾号 6666、创建那一笔迁移、validator 的拒绝、首购过大或没有首购、只有登记的迁移模块能建项目。 |
 | `PikaMintLaunch.fork.t.sol` | 种子期（签名、上限、先到先得、超募、退款）、开池、登阶门票规则、轮次、到期、税款结算和分红。 |
 | `PikaMintMarket.fork.t.sol` | 对着真实 PancakeSwap V2 的市场规则：买、卖、流动性、涨停、拒绝闪电兑换和其他交易场所、税和平台费。 |
+| `PikaMintWarmup.fork.t.sol` | 项目自己的目标和基础上限、预热期（整点开始、签名上限、同时一个、取消和冷却）、超募按权重成交（例子和合计的模糊测试）。 |
 | `PikaMintOrdersLiquidity.fork.t.sol` | 限价单（不差于限价成交、撤单、过期退款）和免税加池。 |
 | `DeployPikaMintMainnet.fork.t.sol` | 主网部署脚本：部署前的拒绝、部署后的核对、按 Four.meme 的做法登记、Safe 允许组合，再经真实 Core 创建一个登阶门票和一个普通铸造，开池并交易。 |
 | `probe/V2Mechanics.fork.t.sol` | 市场合约依赖的 PancakeSwap V2 机制。 |
 
 ## 版本
 
+- **`v1.3.0`**（2026-12-11）：种子期目标可配，加可选的预热期：
+  - `LaunchParams` 末尾加 `seedTarget`、`capPerAddress` 和 `WarmupParams warmup`（`abi.encode` 35 个字，代币模块的参数描述 14 项）。工厂校验目标（1,000～1,000,000 USDT）、基础上限（10 USDT～目标的 5%）、普通铸造价格 `plainPriceE18(seedTarget, treasuryBps)`、登阶门票开池价不低于目标 ÷ 2,000 万、票量默认值按目标 ÷ 10,000 缩放，以及预热参数的范围。
+  - `PikaMintSeed.contribute(amount, cap, weightBps, deadline, signature)`，签名类型 `Contribute(address account,uint256 cap,uint256 weightBps,uint256 deadline)`；超募按权重成交（`allocation()`，开池时记下并发 `Allocated(fillNum, fillDen)`）；预热期内 `cancel()`（`Status.Cancelled`）；`Contributed` 带权重。`LaunchCreated` 带 `seedStart`、`deadline`，工厂有 `warmingUntil`、`warmBlockedUntil` 和 `WarmupCancelled`。
+  - 在 OpenFour 登记的三个合约里，`PikaMintTokenModule` 有改动（参数描述）；`PikaMintToken`、`PikaMintMigrateModule` 的字节码和 `v1.2.0` 一致。
 - **`v1.2.0`**（2026-12-05）：对铸造合约再做了一次审查后的改动：
   - `PikaStairMint.mint` 加参数 `maxCost`，在 `signature` 后面：`mint(tickets, maxTickets, inviter, signature, maxCost, minTokensOut, deadline)`，付款超过它就以 `CostExceeded(cost, maxCost)` 回滚。之前，交易等待期间别人买完本轮会让这笔 Mint 按新票价付款（以调用者的授权为限）；成交价不变时多付的钱也多换代币，所以 `minTokensOut` 拦不住。
   - `PikaMintTokenModule.moduleEncodeSchema()` 补上 `LaunchParams` 的第 11 个字段 `oversubscribe`：按公布的字段依次编码就是 `abi.encode(LaunchParams)`。之前公布的 10 个字段比工厂解码需要的少一个字。
