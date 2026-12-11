@@ -198,12 +198,12 @@ tagged commit:
 
 - **BNB Chain mainnet:** not deployed. Deployment waits for this review and the registration.
 - **BNB Chain testnet:** runs on Pika's own deployment of OpenFour on testnet (not Four.meme's), preset
-  `1778000000111`, quote a test USDT. Deployed from `v1.2.0`.
+  `1778000000112`, quote a test USDT. Deployed from `v1.3.0`.
 
   | Contract | Address |
   | --- | --- |
-  | Factory | `0xb0904bc16e46862097ee897aA62219d31C89d3A3` |
-  | Market | `0x5f8414F1E369F57ceBd8148f46B79902A0023789` |
-  | Token implementation | `0xF6BC550320DE638c9852300a7bCeF148df7BE297` |
-  | Token module | `0xE167FB6aaD0Cce29D4018817DBb097C7faB8c1D4` |
-  | Migrate module | `0x8fBa1Af510989D76478C021Ea2ed56e0F7186a93` |
+  | Factory | `0xF50454F7A2E3fAF230125a8a3a4e24BfECabcd80` |
+  | Market | `0xcE44DDBf94F9b9bfc00Fb9471Cb94f959D8B3219` |
+  | Token implementation | `0xe0B11C268c289C160515cE731b70D85cd1826A3d` |
+  | Token module | `0x4A942CaB461FE1b370dB3429cC812573753f3847` |
+  | Migrate module | `0x6F18264b7B156BC2cf740f84dF164Ad280BBcA31` |

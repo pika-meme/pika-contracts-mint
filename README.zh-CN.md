@@ -138,12 +138,12 @@ RPC_URL=<bsc mainnet rpc> forge test
 ## 部署
 
 - **BNB Chain 主网：** 未部署，等本次审核和登记完成后再部署。
-- **BNB Chain 测试网：** 跑在 Pika 自己在测试网部署的 OpenFour 上（不是 Four.meme 的），组合 `1778000000111`，计价币是测试 USDT。按 `v1.2.0` 部署。
+- **BNB Chain 测试网：** 跑在 Pika 自己在测试网部署的 OpenFour 上（不是 Four.meme 的），组合 `1778000000112`，计价币是测试 USDT。按 `v1.3.0` 部署。
 
   | 合约 | 地址 |
   | --- | --- |
-  | 工厂 | `0xb0904bc16e46862097ee897aA62219d31C89d3A3` |
-  | 市场合约 | `0x5f8414F1E369F57ceBd8148f46B79902A0023789` |
-  | 代币实现 | `0xF6BC550320DE638c9852300a7bCeF148df7BE297` |
-  | 代币模块 | `0xE167FB6aaD0Cce29D4018817DBb097C7faB8c1D4` |
-  | 迁移模块 | `0x8fBa1Af510989D76478C021Ea2ed56e0F7186a93` |
+  | 工厂 | `0xF50454F7A2E3fAF230125a8a3a4e24BfECabcd80` |
+  | 市场合约 | `0xcE44DDBf94F9b9bfc00Fb9471Cb94f959D8B3219` |
+  | 代币实现 | `0xe0B11C268c289C160515cE731b70D85cd1826A3d` |
+  | 代币模块 | `0x4A942CaB461FE1b370dB3429cC812573753f3847` |
+  | 迁移模块 | `0x6F18264b7B156BC2cf740f84dF164Ad280BBcA31` |
