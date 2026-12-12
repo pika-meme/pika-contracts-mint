@@ -4,7 +4,6 @@ pragma solidity ^0.8.26;
 import { Test } from "forge-std/Test.sol";
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { Clones } from "@openzeppelin/contracts/proxy/Clones.sol";
-import { OpenFourToken } from "openfour/token/OpenFourToken.sol";
 import { PikaMintMarket } from "../src/PikaMintMarket.sol";
 import { PikaMintToken } from "../src/PikaMintToken.sol";
 import { PikaMintRouter } from "../src/PikaMintRouter.sol";
@@ -65,7 +64,7 @@ contract MockBook {
 }
 
 /// @notice The Mint market and token against the real PancakeSwap V2 on a BNB Chain mainnet fork. The test contract
-///         stands in for OpenFour's vault (receives the supply), the Mint factory and the seed contract.
+///         stands in for the Mint factory and the seed contract (receives the supply).
 /// @dev The pair opens at 0.001 USDT with 8,000 USDT; buy tax 1%, sell tax 2%, platform fee 0.3% each way, 涨停 15%.
 ///      Skipped without RPC_URL; PIKA_FORK_BLOCK pins a block.
 contract PikaMintMarketForkTest is Test {
@@ -455,25 +454,7 @@ contract PikaMintMarketForkTest is Test {
 
     function _newToken(string memory name, string memory symbol) private returns (PikaMintToken t) {
         t = PikaMintToken(Clones.clone(address(impl)));
-        t.initialize(
-            OpenFourToken.InitArgs({
-                requestId: 1,
-                name: name,
-                symbol: symbol,
-                vault: address(this),
-                maxSupply: SUPPLY,
-                tokenUri: "",
-                curveModule: makeAddr("curve"),
-                tradeModule: makeAddr("trade"),
-                migrateModule: makeAddr("migrate"),
-                tokenModule: makeAddr("tokenModule"),
-                customDataModule: address(0),
-                creator: makeAddr("creator"),
-                quoteAsset: USDT,
-                tokenParams: "",
-                tokenImplVersion: "test"
-            })
-        );
+        t.initialize(name, symbol, address(this));
     }
 
     function _config(uint16 limitUp, uint64 until, address minter_) private view returns (PikaMintMarket.PoolConfig memory) {

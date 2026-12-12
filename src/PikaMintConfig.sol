@@ -39,11 +39,10 @@ struct Bounds {
 }
 
 /// @notice Platform-level settings of the Mint mode (design §3, §9). Owned by the platform treasury Safe. None of them
-///         can touch a launch's funds: the signer only decides who may contribute to a seed and each wallet's daily
-///         tickets (bounded by the launch's own rules on-chain; refunds and claims never need it), the platform
-///         recipient only receives the platform's 20% of treasury shares and the 0.3% trade fee, the bounds only
-///         narrow what new launches may choose, and the OpenFour presets listed here are the only ones whose launches
-///         the factory accepts (Four.meme lists the Mint preset after our deployment).
+///         can touch a launch's funds: the signer only decides what may be created, who may contribute to a seed and
+///         each wallet's daily tickets (bounded by the launch's own rules on-chain; refunds and claims never need
+///         it), the platform recipient only receives the platform's 20% of treasury shares and the 0.3% trade fee,
+///         and the bounds only narrow what new launches may choose.
 contract PikaMintConfig {
     uint256 public constant HARD_MIN_OPEN_PRICE_E18 = 1e14; // 0.0001 USDT per token
     uint256 public constant HARD_MAX_OPEN_PRICE_E18 = 1e21; // 1,000 USDT per token
@@ -68,14 +67,13 @@ contract PikaMintConfig {
 
     address public owner;
     address public pendingOwner;
-    /// @notice Signs each wallet's daily ticket quota (门票任务、邀请、参与资格 are checked by the server).
+    /// @notice Signs each creation (the reviewed name, parameters and token address), each seed contribution's cap and
+    ///         each wallet's daily ticket quota (门票任务、邀请、参与资格 are checked by the server).
     address public signer;
     /// @notice Receives the platform fee: 20% of every treasury share, in quote.
     address public platformRecipient;
     /// @notice Stops new launches; launches already created are not affected.
     bool public creationPaused;
-    /// @notice OpenFour presets of the Mint mode: the factory validates and launches tokens of these only.
-    mapping(uint256 presetId => bool) public presetAllowed;
     Bounds private _bounds;
 
     error Unauthorized();
@@ -87,7 +85,6 @@ contract PikaMintConfig {
     event SignerSet(address indexed signer);
     event PlatformRecipientSet(address indexed recipient);
     event CreationPausedSet(bool paused);
-    event PresetSet(uint256 indexed presetId, bool allowed);
     event BoundsSet(Bounds bounds);
 
     constructor(address owner_, address signer_, address platformRecipient_) {
@@ -152,11 +149,6 @@ contract PikaMintConfig {
     function setCreationPaused(bool paused) external onlyOwner {
         creationPaused = paused;
         emit CreationPausedSet(paused);
-    }
-
-    function setPreset(uint256 presetId, bool allowed) external onlyOwner {
-        presetAllowed[presetId] = allowed;
-        emit PresetSet(presetId, allowed);
     }
 
     /// @notice Narrows (or widens back, never past the hard limits) the ranges of launches created from now on.

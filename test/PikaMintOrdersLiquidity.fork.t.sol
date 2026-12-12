@@ -4,7 +4,6 @@ pragma solidity ^0.8.26;
 import { Test, Vm } from "forge-std/Test.sol";
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { Clones } from "@openzeppelin/contracts/proxy/Clones.sol";
-import { OpenFourToken } from "openfour/token/OpenFourToken.sol";
 import { PikaMintMarket } from "../src/PikaMintMarket.sol";
 import { PikaMintToken } from "../src/PikaMintToken.sol";
 import { PikaMintRouter } from "../src/PikaMintRouter.sol";
@@ -27,7 +26,7 @@ interface IV2LpRouter {
 }
 
 /// @notice R28-19 on a BNB Chain mainnet fork against the real PancakeSwap V2: the Mint liquidity contract (adds
-///         that pay no sale charge) and the Mint limit order book. The test contract stands in for OpenFour's vault,
+///         that pay no sale charge) and the Mint limit order book. The test contract stands in for
 ///         the Mint factory and the seed contract, as in PikaMintMarketForkTest.
 /// @dev Pairs open at 0.001 USDT with 8,000 USDT; buy tax 1%, sell tax 2%, platform fee 0.3% each way.
 ///      Skipped without RPC_URL; PIKA_FORK_BLOCK pins a block.
@@ -308,6 +307,7 @@ contract PikaMintOrdersLiquidityForkTest is Test {
     }
 
     function test_place_validation() public {
+        PikaMintToken fresh = _newToken("Fresh", "FRSH");
         vm.startPrank(user);
         IERC20(USDT).approve(address(book), type(uint256).max);
         vm.expectRevert(PikaMintOrderBook.InvalidOrder.selector);
@@ -318,7 +318,6 @@ contract PikaMintOrdersLiquidityForkTest is Test {
         book.placeBuy(address(token), 10e18, 1e15, uint64(block.timestamp + 400 days));
         vm.expectRevert(PikaMintOrderBook.InvalidOrder.selector);
         book.placeSell(address(token), 100e18, 1e15, 0); // worth 0.1 USDT
-        PikaMintToken fresh = _newToken("Fresh", "FRSH");
         vm.expectRevert(PikaMintOrderBook.NotOpen.selector);
         book.placeBuy(address(fresh), 10e18, 1e15, 0);
         vm.stopPrank();
@@ -442,25 +441,7 @@ contract PikaMintOrdersLiquidityForkTest is Test {
 
     function _newToken(string memory name, string memory symbol) private returns (PikaMintToken t) {
         t = PikaMintToken(Clones.clone(address(impl)));
-        t.initialize(
-            OpenFourToken.InitArgs({
-                requestId: 1,
-                name: name,
-                symbol: symbol,
-                vault: address(this),
-                maxSupply: SUPPLY,
-                tokenUri: "",
-                curveModule: makeAddr("curve"),
-                tradeModule: makeAddr("trade"),
-                migrateModule: makeAddr("migrate"),
-                tokenModule: makeAddr("tokenModule"),
-                customDataModule: address(0),
-                creator: makeAddr("creator"),
-                quoteAsset: USDT,
-                tokenParams: "",
-                tokenImplVersion: "test"
-            })
-        );
+        t.initialize(name, symbol, address(this));
     }
 
     function _open(PikaMintToken t, uint16 limitUp, uint64 until) private returns (IV2LpPair p) {

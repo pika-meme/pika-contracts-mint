@@ -2,12 +2,10 @@
 pragma solidity 0.8.26;
 
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import { SafeERC20 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import { Clones } from "@openzeppelin/contracts/proxy/Clones.sol";
+import { EIP712 } from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
+import { ECDSA } from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import { PikaMintArgs } from "./libraries/PikaMintArgs.sol";
-import { OpenFourTypes } from "openfour/libraries/OpenFourTypes.sol";
-import { IOpenFourPresetValidator } from "openfour/interfaces/IOpenFourPresetValidator.sol";
-import { IOpenFourTokenModule } from "openfour/interfaces/IOpenFourTokenModule.sol";
 import { PikaMintMarket } from "./PikaMintMarket.sol";
 import { IMintV2Factory, IMintV2Pair } from "./libraries/PikaMintV2.sol";
 import { PikaMintConfig, Bounds } from "./PikaMintConfig.sol";
@@ -17,39 +15,29 @@ import { PikaStairMint } from "./PikaStairMint.sol";
 import { PikaMintTaxSplitter } from "./PikaMintTaxSplitter.sol";
 import { LaunchParams, StairParams, TaxSplit, WarmupParams } from "./interfaces/IPikaMintLaunch.sol";
 
-/// @notice The hub of the Mint mode (design §3, §14): the Mint preset's validator on OpenFour, receives each launch's
-///         supply from its migration (in the token's creation transaction) and creates its seed contract; at the
-///         opening registers its PancakeSwap pair with the Mint market and creates its Mint contract (登阶门票) and tax splitter,
-///         then opens the token's market. It never holds anyone's funds beyond the instant it forwards them.
-/// @dev Launch parameters (the token module's `tokenParams`, `abi.encode(LaunchParams)`) are checked against the
-///      requirement's ranges (需求 3.11.1 参数总表) when Core creates the token and again when the launch is created
-///      here, and fixed: nobody can change a launch afterwards. A launch is accepted only from the migrate module
-///      Core's own record names for the token, under a preset the platform config lists. The ranges are the platform
-///      config's bounds (`PikaMintConfig.bounds`), which the platform may only narrow inside the requirement's hard
-///      limits (需求 第八节). And only for a token that is an EIP-1167 clone of the one `PikaMintToken`
-///      implementation bound here (audit 2026-11-29b, M-1): which token code a preset creates is OpenFour
-///      Registry's to say, and a launch's funds must not rest on it.
-contract PikaMintFactory is IOpenFourPresetValidator {
-    using SafeERC20 for IERC20;
-
+/// @notice The hub of the Mint mode (design §3, §17): creates each launch in one transaction — the token (a clone of
+///         the one `PikaMintToken` implementation this factory deployed), its empty PancakeSwap pair and its seed
+///         contract, which receives the whole supply; at the opening registers the pair with the Mint market and
+///         creates its Mint contract (登阶门票) and tax splitter, then opens the token's market. It never holds
+///         anyone's funds.
+/// @dev Standalone since 2026-12-12: no OpenFour Core, Registry, preset, curve or technical first buy stands between
+///      the creator and the launch, so nobody holds a token before the opening and no third party can change which
+///      token code a launch gets (audits 2026-11-28 H-1, 2026-11-29b M-1).
+///
+///      Launch parameters are checked against the requirement's ranges (需求 3.11.1 参数总表) and fixed: nobody can
+///      change a launch afterwards. The ranges are the platform config's bounds (`PikaMintConfig.bounds`), which the
+///      platform may only narrow inside the requirement's hard limits (需求 第八节).
+///
+///      Creations carry the platform's signature over the creator, the salt, the name, the symbol and the
+///      parameters: the server reviews names before it signs, and it hands out salts it searched beforehand so that
+///      the token's address ends in 6666. A salt does not depend on the creator (that is what lets it be searched in
+///      advance); the signature is what binds it to one, so a pending creation's salt is of no use to anyone else.
+contract PikaMintFactory is EIP712 {
     /// @notice Every Mint token is created with the requirement's fixed 1B supply (minted once, at creation).
     uint256 public constant SUPPLY = 1_000_000_000e18;
-    /// @notice OpenFour's curve for the creation's technical first buy, fixed (audit 2026-11-28, H-1): it sells 800M of
-    ///         the supply for 10,000 USDT, so the most that buy can spend (`PikaMintMigrateModule.MAX_CREATION_RAISE`,
-    ///         0.0001 USDT) takes about 31 tokens. Any other sizing would price that buy differently — a small raise
-    ///         amount hands its buyer most of the supply for a fraction of a cent.
-    uint256 public constant CURVE_SALE = 800_000_000e18;
-    uint256 public constant CURVE_RAISE = 10_000e18;
-    /// @notice The most the creation's first buy may have taken out of the supply before the launch is created here:
-    ///         1,000 tokens (a millionth of the supply). Checked on what the factory actually received, whatever the
-    ///         curve and its parameters were.
-    uint256 public constant MAX_CREATION_TOKENS = 1_000e18;
-    /// @notice And the most those tokens may be worth at the launch's open price: 1 USDT (a ten-thousandth of the
-    ///         seed target). The curve sells at about 0.0000032 USDT per token whatever the open price is, which goes
-    ///         up to 1,000 USDT: there 0.00005 USDT buys 15.5 tokens, more than the whole pool holds (audit
-    ///         2026-11-28, H-1). The creation buy must be sized to the open price (0.000000001 USDT buys 0.00031
-    ///         tokens: 0.31 USDT at the highest price).
-    uint256 public constant MAX_CREATION_VALUE = 1e18;
+    /// @notice The platform's signature for a creation; `launch` is `keccak256(abi.encode(name, symbol, params))`.
+    bytes32 public constant CREATE_TYPEHASH =
+        keccak256("Create(address creator,bytes32 salt,bytes32 launch,uint256 deadline)");
     /// @notice 种子期目标 range (需求 3.14 第一节): a plain Mint's price is fixed from the target (R28-29), and the
     ///         ticket defaults scale with target ÷ `TARGET_UNIT`.
     uint256 public constant MIN_SEED_TARGET = 1_000e18;
@@ -68,21 +56,14 @@ contract PikaMintFactory is IOpenFourPresetValidator {
 
     PikaMintMarket public immutable market;
     PikaMintConfig public immutable config;
-    address public immutable deployer;
     /// @notice The only quote asset (USDT, decision D10).
     address public immutable quote;
-    /// @notice OpenFour Core: its record of a token says which migrate module may hand that token's launch here.
-    address public immutable core;
+    /// @notice The `PikaMintToken` implementation every launch's token is a clone of, deployed by this factory's
+    ///         constructor; nothing can change it.
+    address public immutable tokenImplementation;
     address public immutable seedImplementation;
     address public immutable stairImplementation;
     address public immutable splitterImplementation;
-
-    /// @notice The `PikaMintToken` implementation every launch's token must be a clone of, bound once by the
-    ///         deployer (the implementation is built with this factory's address, so it comes after it); nothing
-    ///         can change it afterwards. No launch is created before it is bound.
-    address public tokenImplementation;
-    /// @dev The code hash of an EIP-1167 clone of `tokenImplementation`.
-    bytes32 private tokenCloneHash;
 
     mapping(address token => address) public seedOf;
     mapping(address token => address) public stairOf;
@@ -96,14 +77,20 @@ contract PikaMintFactory is IOpenFourPresetValidator {
     error Unauthorized();
     error InvalidLaunch(string reason);
     error CreationPaused();
-    error AlreadyLaunched();
+    error Expired();
+    error InvalidSignature();
 
-    event TokenImplementationBound(address implementation);
     event LaunchCreated(
-        address indexed token, address indexed seed, LaunchParams params, uint64 seedStart, uint64 deadline
+        address indexed token,
+        address indexed seed,
+        address indexed creator,
+        string name,
+        string symbol,
+        LaunchParams params,
+        uint64 seedStart,
+        uint64 deadline
     );
     event WarmupCancelled(address indexed token, address indexed creator, uint64 blockedUntil);
-    event CreationDust(address indexed token, address indexed to, uint256 amount);
     event MarketOpened(
         address indexed token, address indexed seed, address indexed stair, address splitter, address pair, uint64 guardUntil
     );
@@ -112,119 +99,72 @@ contract PikaMintFactory is IOpenFourPresetValidator {
         PikaMintMarket market_,
         PikaMintConfig config_,
         address quote_,
-        address core_,
         address seedImplementation_,
         address stairImplementation_,
         address splitterImplementation_
-    ) {
+    ) EIP712("PikaMintFactory", "1") {
         market = market_;
         config = config_;
-        deployer = msg.sender;
         quote = quote_;
-        core = core_;
         seedImplementation = seedImplementation_;
         stairImplementation = stairImplementation_;
         splitterImplementation = splitterImplementation_;
-    }
-
-    /// @notice The deployer names the token implementation, once: a `PikaMintToken` built for this factory and its
-    ///         market.
-    function bindTokenImplementation(address implementation) external {
-        if (msg.sender != deployer || tokenImplementation != address(0)) revert Unauthorized();
-        if (
-            implementation.code.length == 0 || PikaMintToken(implementation).mintFactory() != address(this)
-                || PikaMintToken(implementation).mintMarket() != address(market)
-        ) revert InvalidLaunch("token implementation");
-        tokenImplementation = implementation;
-        tokenCloneHash =
-            keccak256(abi.encodePacked(hex"363d3d373d3d3d363d73", implementation, hex"5af43d82803e903d91602b57fd5bf3"));
-        emit TokenImplementationBound(implementation);
-    }
-
-    /// @notice Whether `token`'s code is exactly an EIP-1167 clone of the bound implementation (how OpenFour Core's
-    ///         create deployer makes a preset's token): the audited code, the market and factory it was built
-    ///         with, and nothing else.
-    function isLaunchToken(address token) public view returns (bool) {
-        bytes32 expected = tokenCloneHash;
-        return expected != bytes32(0) && token.codehash == expected;
+        tokenImplementation = address(new PikaMintToken(address(market_), address(this)));
     }
 
     // ---------------------------------------------------------------------------------------------------------
-    // Creation (OpenFour)
+    // Creation
     // ---------------------------------------------------------------------------------------------------------
 
-    /// @notice OpenFour's preset validator: Core calls it before it creates a token of the Mint preset. The quote must
-    ///         be USDT, the supply 1B, the curve the fixed sizing (`CURVE_SALE`, `CURVE_RAISE`) with no module
-    ///         parameters (OpenFour's vault, curve and trade policy and the Mint migrate module take none; the preset
-    ///         has no custom data module) and `tokenParams` a valid `LaunchParams`; refused while creation is paused
-    ///         or before the token implementation is bound.
-    function validate(uint256 presetId, OpenFourTypes.TokenInitParams calldata p) external view {
-        if (tokenCloneHash == bytes32(0)) revert InvalidLaunch("token implementation");
-        if (!config.presetAllowed(presetId)) revert InvalidLaunch("preset");
-        if (config.creationPaused()) revert CreationPaused();
-        if (p.quoteAsset != quote) revert InvalidLaunch("quote");
-        if (p.maxSupply != SUPPLY) revert InvalidLaunch("supply");
-        if (p.saleAmount != CURVE_SALE || p.raiseAmount != CURVE_RAISE) revert InvalidLaunch("curve");
-        if (
-            p.vaultParams.length != 0 || p.curveParams.length != 0 || p.tradeParams.length != 0
-                || p.migrateParams.length != 0 || p.customDataParams.length != 0
-        ) revert InvalidLaunch("module params");
-        _validate(abi.decode(p.tokenParams, (LaunchParams)));
+    /// @notice The address a creation with `salt` gives its token, whoever creates it.
+    function predictToken(bytes32 salt) external view returns (address) {
+        return Clones.predictDeterministicAddress(tokenImplementation, salt);
     }
 
-    /// @notice The launch's migrate module hands the token's supply here in its creation transaction (and the quote of
-    ///         the technical first buy that triggered the migration); the factory creates the seed contract, forwards
-    ///         the supply to it and the quote dust to the platform.
-    /// @dev The caller must be the migrate module Core's record names for `token`, under a listed preset, and the
-    ///      token a clone of the bound implementation (audit 2026-11-29b, M-1: not merely one that names this
-    ///      factory). The parameters are read from the token's module and checked again. The factory must have
-    ///      received the whole 1B supply but at most `MAX_CREATION_TOKENS`, worth at most `MAX_CREATION_VALUE` at the
-    ///      open price (audit 2026-11-28, H-1): the seed phase's contributors pay for a pool nobody else holds tokens
-    ///      against, and this does not rest on the creation's signer or on how OpenFour's curve priced the first buy.
-    function createLaunch(address token) external returns (address seed) {
-        OpenFourTypes.RuntimeConfig memory r = coreRecord(token);
-        if (
-            !r.exists || msg.sender != r.migrateModule || r.quoteAsset != quote || !config.presetAllowed(r.presetId)
-                || !isLaunchToken(token)
-        ) revert Unauthorized();
+    /// @notice Creates a launch, the caller being its creator: its token at the salt's address, its PancakeSwap pair
+    ///         (empty until the opening) and its seed contract with the whole supply. Costs the creator gas only.
+    /// @param signature The platform's signature for the caller, valid until `deadline` (`CREATE_TYPEHASH`).
+    function createLaunch(
+        string calldata name,
+        string calldata symbol,
+        LaunchParams calldata p,
+        bytes32 salt,
+        uint256 deadline,
+        bytes calldata signature
+    ) external returns (address token, address seed) {
         if (config.creationPaused()) revert CreationPaused();
-        if (seedOf[token] != address(0)) revert AlreadyLaunched();
-        LaunchParams memory p = abi.decode(IOpenFourTokenModule(r.tokenModule).getInitParams(), (LaunchParams));
+        if (block.timestamp > deadline) revert Expired();
+        _verify(keccak256(abi.encode(CREATE_TYPEHASH, msg.sender, salt, keccak256(abi.encode(name, symbol, p)), deadline)), signature);
         _validate(p);
-        uint256 supply = IERC20(token).balanceOf(address(this));
-        if (IERC20(token).totalSupply() != SUPPLY) revert InvalidLaunch("creation tokens");
-        uint256 taken = SUPPLY - supply;
-        // At most 1,000e18 tokens times at most 1,000e18 (the highest open price): no overflow.
-        if (taken > MAX_CREATION_TOKENS || taken * p.openPriceE18 / 1e18 > MAX_CREATION_VALUE) {
-            revert InvalidLaunch("creation tokens");
-        }
+        uint64 seedStart = _schedule(p.warmup.warmDays);
+        token = Clones.cloneDeterministic(tokenImplementation, salt); // reverts if the salt was used
         _claimPair(token);
-        // forge-lint: disable-next-line(unsafe-typecast)
-        uint64 seedStart = uint64(block.timestamp);
-        if (p.warmup.warmDays != 0) {
-            // The seed starts on the hour (Singapore time's hours are UTC's) after the warm-up's days.
-            uint256 end = block.timestamp + uint256(p.warmup.warmDays) * 1 days;
-            // forge-lint: disable-next-line(unsafe-typecast)
-            seedStart = uint64((end + 1 hours - 1) / 1 hours * 1 hours);
-            address creator = r.creator;
-            if (block.timestamp < warmingUntil[creator] || block.timestamp < warmBlockedUntil[creator]) {
-                revert InvalidLaunch("warm-up");
-            }
-            warmingUntil[creator] = seedStart;
-        }
         seed = Clones.cloneWithImmutableArgs(
-            seedImplementation, PikaMintArgs.encode(address(this), token, quote, p, abi.encodePacked(seedStart, r.creator))
+            seedImplementation, PikaMintArgs.encode(address(this), token, quote, p, abi.encodePacked(seedStart, msg.sender))
         );
         seedOf[token] = seed;
         PikaMintSeed(seed).initialize();
-        IERC20(token).safeTransfer(seed, supply);
-        uint256 dust = IERC20(quote).balanceOf(address(this));
-        if (dust != 0) {
-            address to = config.platformRecipient();
-            IERC20(quote).safeTransfer(to, dust);
-            emit CreationDust(token, to, dust);
+        PikaMintToken(token).initialize(name, symbol, seed);
+        emit LaunchCreated(token, seed, msg.sender, name, symbol, p, seedStart, PikaMintSeed(seed).deadline());
+    }
+
+    function _verify(bytes32 structHash, bytes calldata signature) private view {
+        address signer = config.signer();
+        (address recovered, ECDSA.RecoverError err,) = ECDSA.tryRecover(_hashTypedDataV4(structHash), signature);
+        if (err != ECDSA.RecoverError.NoError || recovered != signer || signer == address(0)) revert InvalidSignature();
+    }
+
+    /// @dev When the seed starts: now, or the first hour (Singapore time's hours are UTC's) after the warm-up's days.
+    ///      A creator has one warm-up at a time, and none for a while after it cancelled one.
+    function _schedule(uint256 warmDays) private returns (uint64 seedStart) {
+        // forge-lint: disable-next-line(unsafe-typecast)
+        if (warmDays == 0) return uint64(block.timestamp);
+        if (block.timestamp < warmingUntil[msg.sender] || block.timestamp < warmBlockedUntil[msg.sender]) {
+            revert InvalidLaunch("warm-up");
         }
-        emit LaunchCreated(token, seed, p, seedStart, PikaMintSeed(seed).deadline());
+        // forge-lint: disable-next-line(unsafe-typecast)
+        seedStart = uint64((block.timestamp + warmDays * 1 days + 1 hours - 1) / 1 hours * 1 hours);
+        warmingUntil[msg.sender] = seedStart;
     }
 
     /// @notice A launch's seed reports its creator cancelled it during the warm-up: the creator may warm up another
@@ -239,25 +179,14 @@ contract PikaMintFactory is IOpenFourPresetValidator {
         emit WarmupCancelled(token, creator, until);
     }
 
-    /// @dev The launch's PancakeSwap pair is created here, in the token's creation transaction, and must be empty.
-    ///      From now on it has code, so the token's venue guard keeps the token out of it until the opening. Left
-    ///      for later, its address would have no code: tokens sent there (the creation's first buy leaves its buyer
-    ///      some) with a little quote would mint the pair's first LP tokens at any price, and that holder could
-    ///      take a share of the pool's tokens out after the opening.
+    /// @dev The launch's PancakeSwap pair is created here, in the token's creation transaction, before any token
+    ///      exists. From now on it has code, so the token's venue guard keeps the token out of it until the opening.
+    ///      Someone may have created it for the token's address beforehand; without tokens it cannot have liquidity.
     function _claimPair(address token) private {
         IMintV2Factory pairs = market.pairFactory();
         address pair = pairs.getPair(token, quote);
         if (pair == address(0)) pair = pairs.createPair(token, quote);
-        if (IERC20(token).balanceOf(pair) != 0 || IMintV2Pair(pair).totalSupply() != 0) revert InvalidLaunch("pair");
-    }
-
-    /// @notice Core's runtime record of `token` (`OpenFourCore.tokens`).
-    function coreRecord(address token) public view returns (OpenFourTypes.RuntimeConfig memory record) {
-        (bool ok, bytes memory out) = core.staticcall(abi.encodeWithSignature("tokens(address)", token));
-        if (!ok) revert Unauthorized();
-        // The getter returns the record's fields as separate values: they encode exactly like the record as one tuple
-        // after its offset word (as Pika's hub reads it).
-        record = abi.decode(bytes.concat(bytes32(uint256(32)), out), (OpenFourTypes.RuntimeConfig));
+        if (IMintV2Pair(pair).totalSupply() != 0) revert InvalidLaunch("pair");
     }
 
     // ---------------------------------------------------------------------------------------------------------

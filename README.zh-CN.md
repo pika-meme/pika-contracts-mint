@@ -2,38 +2,15 @@
 
 [English](README.md)
 
-这是 Pika 在 OpenFour 上的第二种发射模式「铸造发射」（Mint 模式）的合约，提交 OpenFour 审核。它和 Pika 的曲线发射（在 `pika-meme/pika-contracts` 审核）是分开的：两者不共用合约、存储或角色，这里的东西也不改动曲线发射已经登记或部署的任何合约。
+这是 Pika 的第二种发射模式「铸造发射」（Mint 模式）的合约。它和 Pika 的曲线发射（`pika-meme/pika-contracts`，跑在 OpenFour 上）是分开的：两者不共用合约、存储或角色。
 
-铸造代币和别的 OpenFour 代币一样由 OpenFour Core 创建：登记过的代币实现的 EIP-1167 克隆，地址尾号 6666。不同的是它**没有内盘**：
-
-1. 平台服务端在创建交易里带一笔 0.000000001 USDT 的技术性首购，铸造组合的迁移模块在这第一笔买入时就迁移。
-2. 全部供应交给铸造工厂，开始定价认购（种子期）。
-3. 之后代币在自己和 USDT 的 PancakeSwap V2 交易对上交易，受铸造市场合约的规则约束。
-
-## 给 OpenFour：需要登记的内容
-
-在 OpenFour 登记的是下面三个合约。它们用 OpenFour 的编译环境构建：solc 0.8.24、`paris`、via-IR、optimizer 200、不用 transient 存储。`script/build_openfour.sh` 负责构建，部署脚本从这份产物部署它们。
-
-| 合约 | Registry 条目 | 标签（`descriptor()`） |
-| --- | --- | --- |
-| `src/PikaMintToken.sol` | 代币实现 | `token.pika.mint` |
-| `src/openfour/PikaMintTokenModule.sol` | 模块，kind 0（Token） | `module.token.pika_mint` |
-| `src/openfour/PikaMintMigrateModule.sol` | 模块，kind 4（Migrate） | `module.migrate.pika_mint` |
-
-铸造组合用上面两个模块。vault、curve、trade 三个槽位用 OpenFour 的标准模块 `VAULT_BASIC`、`CURVE_BONDING`、`TRADE_SIMPLE`，和 Pika 线上的曲线组合 `1778027615737` 一样。组合的 validator 是铸造工厂 `PikaMintFactory`，它只接受：
-
-- `saleAmount` 8 亿、`raiseAmount` 10,000 USDT；
-- vault / curve / trade / migrate / custom-data 参数为空；
-- `tokenParams` = `abi.encode(LaunchParams)`，并且在平台参数范围内；
-- 代币是部署时绑定的实现的克隆。
-
-迁移模块和工厂都会拒绝首购买走超过 1,000 枚代币的创建；工厂还要求这些代币按开池价折算不超过 1 USDT。
-
-`script/DeployPikaMintMainnet.s.sol` 会打印需要登记的地址（"FOR FOUR.MEME" 开头的几行）。平台 Safe 允许组合 id（`PikaMintConfig.setPreset`）之前，工厂拒绝一切创建。
+从 `v2.0.0` 起铸造发射**独立运行**。`v1.3.0` 及之前，代币经 OpenFour Core 创建并在创建那一笔迁移；现在由 `PikaMintFactory` 直接创建，这里的合约不使用 OpenFour，也不在 OpenFour 登记。铸造项目没有内盘：全部供应进入定价认购（种子期），之后代币在自己和 USDT 的 PancakeSwap V2 交易对上交易，受铸造市场合约的规则约束。
 
 ## 生命周期和资金流
 
-1. **创建。** OpenFour Core 创建并初始化代币，代币模块保存发行参数。技术性首购在同一笔交易里触发迁移：迁移模块把全部 10 亿枚交给工厂，工厂克隆出这个项目的种子期合约。
+1. **创建。** 创建者调用 `PikaMintFactory.createLaunch(name, symbol, params, salt, deadline, signature)`。工厂在一笔交易里用 CREATE2 克隆代币（EIP-1167）、建好空的 PancakeSwap V2 交易对、克隆这个项目的种子期合约，并把全部 10 亿枚铸给它。创建者只付 Gas：没有费用、不用授权、没有首购。
+   - 调用要带平台服务端的 EIP-712 签名：`Create(address creator,bytes32 salt,bytes32 launch,uint256 deadline)`，其中 `launch = keccak256(abi.encode(name, symbol, params))`，`creator` 是调用者。全部参数范围由工厂自己检查，签名只决定谁可以创建什么。
+   - 代币地址只取决于工厂、代币实现和盐值。Pika 的地址以 6666 结尾：服务端提前算好这样的盐值，每次创建签进去一个。合约不检查尾号。
 
 2. **种子期（`PikaMintSeed`）。**
    - 定价认购，目标由项目设定（1,000～1,000,000 USDT），每个地址的基础上限 10 USDT～目标的 5%。
@@ -68,26 +45,22 @@
 - **没有任何合约留有管理员动用户资金的入口。**
   - 种子期：退款和领取都不需要签名，也不需要 owner。
   - 门票、税款分配、挂单合约：没有 owner。
-  - 市场合约和工厂：一次性绑定由部署钱包在部署时完成，不能重做。
+  - 市场合约：一次性绑定（加池合约、工厂）由部署钱包在部署时完成，不能重做。工厂没有 owner，代币实现由它的构造函数部署。
 - **`PikaMintConfig` 归平台金库 Safe**（2/3 多签，`0xcc9C0956fF06efE7CA9F6B44fF68B2161C0Aa877`）。它可以：
-  - 设置额度签名人和平台收款地址；
-  - 允许组合 id；
+  - 设置签名人和平台收款地址；
   - 收窄（不能放宽）参数范围，只影响之后新建的项目；
   - 暂停新建。
 
   Safe 碰不到任何项目的资金。
-- **额度签名人**（主网 `0x5A04d41369262e75bCbdEC11B33A00762533cc32`，服务端持有的 EOA）。它决定谁能认购、每个钱包每天能 Mint 几张，都在项目的链上规则以内；拿不到资金，Safe 可以替换。
+- **签名人**（主网 `0x5A04d41369262e75bCbdEC11B33A00762533cc32`，服务端持有的 EOA）。它决定能创建哪些项目、谁能认购、每个钱包每天能 Mint 几张，都在链上规则以内；拿不到资金，Safe 可以替换。
 - **Keeper。** 平台 keeper 负责推送种子期代币和退款、结算税款、成交限价单。这些调用任何人都能做，合约会检查结果，keeper 没有特殊权限。
-- **OpenFour Registry 的 owner（Four.meme）。** 即使换掉铸造组合的代币实现，也影响不到已有项目；工厂只接受部署时绑定的那个实现的克隆。
 
 ## 仓库结构
 
 | 路径 | 内容 |
 | --- | --- |
-| `src/` | 全部铸造合约：`src/openfour/` 是两个 OpenFour 模块，`src/libraries/` 是克隆参数、V2 计算和费用计算，`src/interfaces/` 是发行参数类型。 |
-| `openfour/` | OpenFour 的公开接口、`OpenFourTypes`、`OpenFourToken` 及其依赖的 OpenZeppelin 4.9.6 文件，原样拷贝自 `four-meme-community/openfour-docs`（MIT，见 `openfour/README.md`）。 |
-| `pika/` | `PikaCodeBlob`：代币模块和 Pika 曲线合约共用的一个库。 |
-| `script/` | `DeployPikaMintMainnet.s.sol`（主网部署脚本，还没广播）和 `build_openfour.sh`。 |
+| `src/` | 全部铸造合约：`src/libraries/` 是克隆参数、V2 计算和费用计算，`src/interfaces/` 是发行参数类型。 |
+| `script/` | `DeployPikaMintMainnet.s.sol`（主网部署脚本，还没广播）。 |
 | `test/` | 单元测试和 BNB Chain 主网分叉测试（见下）。 |
 | `lib/` | 固定提交的 git 子模块：forge-std v1.12.0、OpenZeppelin Contracts v5.4.0。 |
 
@@ -100,26 +73,31 @@
 ```bash
 git clone --recurse-submodules https://github.com/pika-meme/pika-contracts-mint.git
 cd pika-contracts-mint
-./script/build_openfour.sh          # 用 OpenFour 的编译环境构建三个登记合约（out-openfour/）
 forge build
 RPC_URL=<bsc mainnet rpc> forge test
 ```
 
-没有 `RPC_URL` 时分叉测试会跳过，`PIKA_FORK_BLOCK` 可以固定分叉块。一共 108 项，在打 tag 的提交上全部通过：
+没有 `RPC_URL` 时分叉测试会跳过，`PIKA_FORK_BLOCK` 可以固定分叉块。一共 105 项，在打 tag 的提交上全部通过：
 
 | 测试 | 覆盖 |
 | --- | --- |
-| `PikaMintArgs.t.sol` | 克隆不可变参数的编码；代币模块公布的参数描述和 `abi.encode(LaunchParams)` 一致。 |
-| `PikaMintOpenFour.fork.t.sol` | 在主网分叉上经真实的 OpenFour Core 创建：尾号 6666、创建那一笔迁移、validator 的拒绝、首购过大或没有首购、只有登记的迁移模块能建项目。 |
+| `PikaMintArgs.t.sol` | 克隆不可变参数的编码。 |
+| `PikaMintCreation.fork.t.sol` | 创建：提前算好的盐值得到的地址（尾号 6666）、创建后的状态、各种签名被拒（换创建者、换参数、过期、重放、别的签名人）、暂停、参数校验。 |
 | `PikaMintLaunch.fork.t.sol` | 种子期（签名、上限、先到先得、超募、退款）、开池、登阶门票规则、轮次、到期、税款结算和分红。 |
 | `PikaMintMarket.fork.t.sol` | 对着真实 PancakeSwap V2 的市场规则：买、卖、流动性、涨停、拒绝闪电兑换和其他交易场所、税和平台费。 |
 | `PikaMintWarmup.fork.t.sol` | 项目自己的目标和基础上限、预热期（整点开始、签名上限、同时一个、取消和冷却）、超募按权重成交（例子和合计的模糊测试）。 |
 | `PikaMintOrdersLiquidity.fork.t.sol` | 限价单（不差于限价成交、撤单、过期退款）和免税加池。 |
-| `DeployPikaMintMainnet.fork.t.sol` | 主网部署脚本：部署前的拒绝、部署后的核对、按 Four.meme 的做法登记、Safe 允许组合，再经真实 Core 创建一个登阶门票和一个普通铸造，开池并交易。 |
+| `DeployPikaMintMainnet.fork.t.sol` | 主网部署脚本：部署前的拒绝、部署后的核对，再创建一个登阶门票和一个普通铸造，开池并交易。 |
 | `probe/V2Mechanics.fork.t.sol` | 市场合约依赖的 PancakeSwap V2 机制。 |
 
 ## 版本
 
+- **`v2.0.0`**（2026-12-12）：独立运行，不再依赖 OpenFour：
+  - `PikaMintFactory.createLaunch(name, symbol, params, salt, deadline, signature)` 取代经 OpenFour Core 的创建、组合校验器、迁移模块和技术性首购。`LaunchCreated` 带 `creator`、`name`、`symbol`；新增 `predictToken(salt)`；去掉 `coreRecord`、`validate`、`bindTokenImplementation`、`isLaunchToken`、`CreationDust`。构造函数改成六个地址，并自己部署代币实现。
+  - `PikaMintToken` 不再继承 `OpenFourToken`：普通 ERC20，转账规则、分红簿和按需铸币额度不变，由工厂初始化一次。
+  - `PikaMintConfig` 去掉组合名单（`setPreset`、`presetAllowed`）。
+  - 删除 `src/openfour/`、`openfour/`、`pika/` 和 `script/build_openfour.sh`；全部合约用同一套编译设置（solc 0.8.26、cancun、200 次优化）。
+  - 市场、种子期、门票、税款分配、路由、挂单、加池合约的规则不变。
 - **`v1.3.0`**（2026-12-11）：种子期目标可配，加可选的预热期：
   - `LaunchParams` 末尾加 `seedTarget`、`capPerAddress` 和 `WarmupParams warmup`（`abi.encode` 35 个字，代币模块的参数描述 14 项）。工厂校验目标（1,000～1,000,000 USDT）、基础上限（10 USDT～目标的 5%）、普通铸造价格 `plainPriceE18(seedTarget, treasuryBps)`、登阶门票开池价不低于目标 ÷ 2,000 万、票量默认值按目标 ÷ 10,000 缩放，以及预热参数的范围。
   - `PikaMintSeed.contribute(amount, cap, weightBps, deadline, signature)`，签名类型 `Contribute(address account,uint256 cap,uint256 weightBps,uint256 deadline)`；超募按权重成交（`allocation()`，开池时记下并发 `Allocated(fillNum, fillDen)`）；预热期内 `cancel()`（`Status.Cancelled`）；`Contributed` 带权重。`LaunchCreated` 带 `seedStart`、`deadline`，工厂有 `warmingUntil`、`warmBlockedUntil` 和 `WarmupCancelled`。
@@ -137,13 +115,11 @@ RPC_URL=<bsc mainnet rpc> forge test
 
 ## 部署
 
-- **BNB Chain 主网：** 未部署，等本次审核和登记完成后再部署。
-- **BNB Chain 测试网：** 跑在 Pika 自己在测试网部署的 OpenFour 上（不是 Four.meme 的），组合 `1778000000112`，计价币是测试 USDT。按 `v1.3.0` 部署。
+- **BNB Chain 主网：** 未部署。
+- **BNB Chain 测试网：** 报价币是测试 USDT。从 `v2.0.0` 部署。
 
   | 合约 | 地址 |
   | --- | --- |
-  | 工厂 | `0xF50454F7A2E3fAF230125a8a3a4e24BfECabcd80` |
-  | 市场合约 | `0xcE44DDBf94F9b9bfc00Fb9471Cb94f959D8B3219` |
-  | 代币实现 | `0xe0B11C268c289C160515cE731b70D85cd1826A3d` |
-  | 代币模块 | `0x4A942CaB461FE1b370dB3429cC812573753f3847` |
-  | 迁移模块 | `0x6F18264b7B156BC2cf740f84dF164Ad280BBcA31` |
+  | 工厂 | `0x99AAE08e05240093004dfb1F945cd0cf32207c9c` |
+  | 市场合约 | `0x84ce848D383EF8670C851A97210aE95785ab61C8` |
+  | 代币实现 | `0xf99cC069e626A9f4d6a32AcC0e79b8fD67C9846f` |

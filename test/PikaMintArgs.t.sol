@@ -9,8 +9,6 @@ import { PikaMintSeed } from "../src/PikaMintSeed.sol";
 import { PikaStairMint } from "../src/PikaStairMint.sol";
 import { PikaMintTaxSplitter } from "../src/PikaMintTaxSplitter.sol";
 import { PikaMintMarket } from "../src/PikaMintMarket.sol";
-import { PikaMintTokenModule } from "../src/openfour/PikaMintTokenModule.sol";
-import { ModuleEncodeSchema } from "openfour/libraries/OpenFourTypes.sol";
 
 /// @dev Reads its own clone arguments the way the seed, ticket Mint and tax splitter do.
 contract ArgsProbe {
@@ -115,54 +113,5 @@ contract PikaMintArgsTest is Test {
             vm.expectRevert();
             PikaMintSeed(clone).initialize();
         }
-    }
-}
-
-/// @notice The token module's published schema (`IOpenFourModuleSchema`): an integrator that encodes the listed fields
-///         flat, in order, produces exactly the `abi.encode(LaunchParams)` the factory decodes (review 2026-12-05 L1:
-///         the list ended before `oversubscribe`, a word short of what `abi.decode` needs).
-contract PikaMintSchemaTest is Test {
-    function testFuzz_schemaIsTheWholeLaunchParams(LaunchParams memory p) public {
-        ModuleEncodeSchema memory schema = new PikaMintTokenModule(address(this), address(this)).moduleEncodeSchema();
-        string[14] memory names = [
-            "treasuryWallet", "openPriceE18", "durationDays", "thresholdBps", "treasuryBps", "buyTaxBps", "sellTaxBps",
-            "taxSplit", "stair", "stairParams", "oversubscribe", "seedTarget", "capPerAddress", "warmup"
-        ];
-        string[14] memory types = [
-            "address", "uint256", "uint32", "uint16", "uint16", "uint16", "uint16",
-            "(uint16,uint16,uint16,uint16,uint64,bool)", "bool",
-            "(uint32,uint16,uint256,uint32,uint16,uint16,uint16,uint16,uint32)", "bool", "uint128", "uint128",
-            "(uint16,uint8,uint32,uint32,uint16,uint128,uint8,uint16,uint16)"
-        ];
-        assertEq(schema.params.length, 14);
-        for (uint256 i; i < 14; i++) {
-            assertEq(schema.params[i].name, names[i]);
-            assertEq(schema.params[i].abiType, types[i]);
-        }
-        // The flat encoding of those eleven values, typed as the schema says.
-        // (All static: two flat encodings concatenated are one.)
-        bytes memory flat = bytes.concat(
-            abi.encode(p.treasuryWallet, p.openPriceE18, p.durationDays, p.thresholdBps, p.treasuryBps, p.buyTaxBps),
-            _rest(p)
-        );
-        assertEq(flat, abi.encode(p));
-        assertEq(abi.encode(this.decode(flat)), abi.encode(p));
-    }
-
-    function _rest(LaunchParams memory p) private pure returns (bytes memory) {
-        return abi.encode(
-            p.sellTaxBps,
-            p.taxSplit,
-            p.stair,
-            p.stairParams,
-            p.oversubscribe,
-            p.seedTarget,
-            p.capPerAddress,
-            p.warmup
-        );
-    }
-
-    function decode(bytes calldata encoded) external pure returns (LaunchParams memory) {
-        return abi.decode(encoded, (LaunchParams));
     }
 }

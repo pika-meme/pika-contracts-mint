@@ -1,32 +1,32 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.8.24;
+pragma solidity 0.8.26;
 
 import { ECDSA } from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
-import { OpenFourToken } from "openfour/token/OpenFourToken.sol";
-import { ERC20 } from "openfour/oz/ERC20.sol";
+import { ERC20 } from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import { IPikaMintMarket, IPikaMintHolderBook } from "./interfaces/IPikaMint.sol";
 
-/// @notice Pika Mint token (docs/PIKA_MINT_DESIGN.md §8, §16): created by OpenFour Core like every Pika token (an
-///         EIP-1167 clone of this implementation, address ending in 6666), migrated in its creation transaction, then
+/// @notice Pika Mint token (docs/PIKA_MINT_DESIGN.md §8, §16, §17): an EIP-1167 clone of this implementation that the
+///         Mint factory deploys itself (CREATE2, at an address ending in 6666 that the server searched beforehand),
 ///         sold in its seed phase and traded on its PancakeSwap V2 pair under the Mint market's rules
 ///         (`PikaMintMarket`).
-/// @dev Registered with OpenFour, so it builds under OpenFour's compiler settings (0.8.24, paris, no transient
-///      storage) and calls the outer contracts through interfaces only.
+/// @dev A standalone ERC20 since 2026-12-12 (created by OpenFour Core before): nothing outside the Mint contracts has
+///      any say in it. It is not upgradeable and has no owner.
 ///
-///      Supply (需求 3.11.1 第八节; R28-29 / R28-30, 2026-12-04): Core mints its `maxSupply` (1B) at creation. At the
-///      opening a plain Mint sends what the seed phase and the pool do not need to 0xdead. 登阶门票 mints on demand
-///      instead of holding a reserve: the seed contract burns what the seed phase and the pool do not need and it
-///      becomes the Mint contract's allowance (`mintable`), which only the Mint contract mints from, ticket by ticket,
-///      until the venue guard ends (day 361); so the total ever minted stays within 1B and the on-chain supply is what
-///      was minted. What is not minted by then is void. Anyone may burn their own tokens.
+///      Supply (需求 3.11.1 第八节; R28-29 / R28-30, 2026-12-04): the whole 1B is minted to the launch's seed contract
+///      in the creation transaction; nobody else holds a token before the opening. At the opening a plain Mint sends
+///      what the seed phase and the pool do not need to 0xdead. 登阶门票 mints on demand instead of holding a
+///      reserve: the seed contract burns what the seed phase and the pool do not need and it becomes the Mint
+///      contract's allowance (`mintable`), which only the Mint contract mints from, ticket by ticket, until the venue
+///      guard ends (day 361); so the total ever minted stays within 1B and the on-chain supply is what was minted.
+///      What is not minted by then is void. Anyone may burn their own tokens.
 ///
 ///      The pair (from the opening, for the token's whole life): every transfer to or from the launch's own
 ///      PancakeSwap pair is put to the Mint market first, which refuses what it must (an unpaid swap, a buy above the
 ///      day's price limit) and says how much of it is the launch's trade tax and the platform's fee; the token sends
 ///      that part to the launch's tax splitter. Wallet-to-wallet transfers pay nothing.
 ///
-///      Before the opening the token moves only to or from the launch's own accounts (OpenFour's vault and modules,
-///      the Mint factory, the burn address): the few tokens the creation's first buy leaves its buyer stay put.
+///      Before the opening the token moves only to or from the launch's own accounts (the burn address: nobody else
+///      holds any).
 ///
 ///      Venue guard (登阶门票 days 1–360, and every launch before its opening; design §8.1): transfers to or from any
 ///      other recognised trading venue are refused in both directions. A venue is any contract that says it pairs
@@ -39,7 +39,10 @@ import { IPikaMintMarket, IPikaMintHolderBook } from "./interfaces/IPikaMint.sol
 ///
 ///      Every balance change is reported to the launch's dividend book once the market opened (same contract as
 ///      Pika's `IPikaHolderBook`). There is no owner and no path that moves anyone's tokens.
-contract PikaMintToken is OpenFourToken {
+contract PikaMintToken is ERC20 {
+    /// @notice The supply every launch is created with, and the most that can ever exist.
+    uint256 public constant MAX_SUPPLY = 1_000_000_000e18;
+
     address private constant DEAD = 0x000000000000000000000000000000000000dEaD;
     address private constant UNISWAP_V4_MANAGER = 0x28e2Ea090877bF75740558f6BFB36A5ffeE9e9dF;
     uint256 private constant PROBE_GAS = 30_000;
@@ -54,8 +57,11 @@ contract PikaMintToken is OpenFourToken {
 
     /// @notice The Mint market: asked on every transfer to or from the pair.
     address public immutable mintMarket;
-    /// @notice The Mint factory: opens the market once; never moves tokens.
+    /// @notice The Mint factory: creates the token and opens the market, once each; never moves tokens.
     address public immutable mintFactory;
+
+    string private _tokenName;
+    string private _tokenSymbol;
 
     /// @notice The launch's PancakeSwap pair, the only pool it trades on while guarded; zero before the opening.
     address public pair;
@@ -97,19 +103,30 @@ contract PikaMintToken is OpenFourToken {
     /// @notice The Mint contract minted `amount` from its allowance.
     event StairMinted(address indexed to, uint256 amount, uint256 mintable);
 
-    constructor(address mintMarket_, address mintFactory_) {
+    constructor(address mintMarket_, address mintFactory_) ERC20("", "") {
         if (mintMarket_ == address(0) || mintFactory_ == address(0)) revert InvalidConfiguration();
         mintMarket = mintMarket_;
         mintFactory = mintFactory_;
+        _nameHash = bytes32(uint256(1)); // the implementation itself is never initialized
     }
 
-    function initialize(InitArgs calldata c) external override initializer {
-        __OpenFourToken_init(c);
-        _nameHash = keccak256(bytes(c.name));
+    /// @notice The factory names the clone and mints the whole supply to the launch's seed contract, once, in the
+    ///         transaction that deploys it.
+    function initialize(string calldata name_, string calldata symbol_, address seed_) external {
+        if (msg.sender != mintFactory || _nameHash != bytes32(0)) revert Unauthorized();
+        if (bytes(name_).length == 0 || bytes(symbol_).length == 0 || seed_ == address(0)) revert InvalidConfiguration();
+        _tokenName = name_;
+        _tokenSymbol = symbol_;
+        _nameHash = keccak256(bytes(name_));
+        _mint(seed_, MAX_SUPPLY);
     }
 
-    function _descriptorTag() internal pure override returns (string memory) {
-        return "token.pika.mint";
+    function name() public view override returns (string memory) {
+        return _tokenName;
+    }
+
+    function symbol() public view override returns (string memory) {
+        return _tokenSymbol;
     }
 
     /// @notice The factory opens the market once, when the seed phase succeeds: `pair_` becomes the launch's pair,
@@ -184,37 +201,37 @@ contract PikaMintToken is OpenFourToken {
     /// @dev A transfer to or from the launch's pair goes to the Mint market first; what it charges (the tax and
     ///      the platform fee) goes to the tax splitter and the rest moves as asked: a buyer receives the pair's
     ///      output less the charge (the pair's balance falls by the whole amount), a seller's tokens reach the pair
-    ///      less the charge (so sales go through routers' fee-on-transfer functions).
-    function _transfer(address from, address to, uint256 amount) internal override {
+    ///      less the charge (so sales go through routers' fee-on-transfer functions). Mints and burns are no trades.
+    function _update(address from, address to, uint256 amount) internal override {
         address p = pair;
-        if (p != address(0) && (from == p || to == p)) {
+        if (p != address(0) && (from == p || to == p) && from != address(0) && to != address(0)) {
             (uint256 tax, uint256 fee) = IPikaMintMarket(mintMarket).onPairTransfer(from, to, amount);
             uint256 levy = tax + fee;
             if (levy != 0) {
-                super._transfer(from, taxSink, levy);
+                _move(from, taxSink, levy);
                 amount -= levy;
             }
         }
-        super._transfer(from, to, amount);
+        _move(from, to, amount);
     }
 
-    /// @dev OpenFour's own pre-migration pool check (`_blocksBeforeMigration`) is skipped: this token migrates in its
-    ///      creation transaction and its migrate module lists no pool, so the check could never fire (as PikaToken).
-    function _beforeTokenTransfer(address from, address to, uint256 amount) internal override {
-        ERC20._beforeTokenTransfer(from, to, amount);
-        // Before the opening nothing moves between outside holders (the creation's first buy leaves its buyer a few
-        // tokens): above all not to the pair's future address, which has no code yet and would otherwise let its
-        // holder mint the pair's first LP tokens at a price of its choosing, ahead of the opening liquidity.
+    /// @dev One movement of tokens: the venue guard, the balances, the dividend book.
+    function _move(address from, address to, uint256 amount) private {
+        // Before the opening nothing moves between outside holders: above all not to the pair, whose first LP tokens
+        // would otherwise go to whoever funded it ahead of the opening liquidity.
         if (!opened && !_isOwn(from) && !_isOwn(to)) revert NotOpenYet();
-        if (!guarded()) return;
-        if (_venue(from)) revert ForbiddenVenue(from);
-        if (_venue(to)) revert ForbiddenVenue(to);
+        // Minted tokens only ever go to the launch's own contracts (`initialize`, `stairMint`).
+        if (from != address(0) && guarded()) {
+            if (_venue(from)) revert ForbiddenVenue(from);
+            if (_venue(to)) revert ForbiddenVenue(to);
+        }
+        super._update(from, to, amount);
+        _report(from, to);
     }
 
     /// @dev Balances and dividend shares stand or fall together (as PikaToken): a book that reverts reverts the
     ///      transfer. The launch's own accounts report a zero balance; nothing is reported between two of them.
-    function _afterTokenTransfer(address from, address to, uint256 amount) internal override {
-        super._afterTokenTransfer(from, to, amount);
+    function _report(address from, address to) private {
         address book = holderBook;
         if (book == address(0)) return;
         bool fromOwn = _isOwn(from);
@@ -224,11 +241,10 @@ contract PikaMintToken is OpenFourToken {
     }
 
     /// @dev The launch's own accounts: the zero and burn addresses, its pair, the Mint market and factory, this
-    ///      token, OpenFour's vault and modules, the seed contract, the Mint contract and the tax splitter.
+    ///      token and, from the opening, the seed contract, the Mint contract and the tax splitter.
     function _isOwn(address a) private view returns (bool) {
         return a == address(0) || a == DEAD || (a == pair && a != address(0)) || a == mintMarket || a == mintFactory
-            || a == address(this) || a == vault || a == curveModule || a == tradeModule || a == migrateModule
-            || a == tokenModule || own[a];
+            || a == address(this) || own[a];
     }
 
     /// @notice Whether `account` is one of the launch's own accounts (never a dividend holder).

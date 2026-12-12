@@ -2,49 +2,28 @@
 
 [中文](README.zh-CN.md)
 
-Pika's second launch mode on OpenFour, **Mint mode (铸造发射)**, submitted for OpenFour's review. It is separate from
-Pika's curve launches (reviewed in `pika-meme/pika-contracts`). The two modes share no contracts, storage or roles,
-and nothing here changes a contract already registered or deployed for the curve mode.
+Pika's second launch mode, **Mint mode (铸造发射)**. It is separate from Pika's curve launches
+(`pika-meme/pika-contracts`, on OpenFour): the two modes share no contracts, storage or roles.
 
-A Mint token is created by OpenFour Core like any OpenFour token: an EIP-1167 clone of a registered token
-implementation, with its address ending in 6666. The difference is that it **has no inner market**. The Mint preset's
-migrate module migrates the token on its very first buy. That buy is a technical dust buy of 0.000000001 USDT that the
-platform server places in the creation transaction itself. The whole supply then goes to the Mint factory, which
-starts a fixed-price seed sale. After the sale the token trades on its own PancakeSwap V2 pair against USDT, under the
-Mint market's rules.
-
-## For OpenFour: what to register
-
-Three contracts are registered with OpenFour. They build under OpenFour's compiler settings: solc 0.8.24, `paris`,
-via-IR, 200 optimizer runs, no transient storage. `script/build_openfour.sh` builds them, and the deployment script
-deploys them from that build.
-
-| Contract | Registry entry | Tag (`descriptor()`) |
-| --- | --- | --- |
-| `src/PikaMintToken.sol` | token implementation | `token.pika.mint` |
-| `src/openfour/PikaMintTokenModule.sol` | module, kind 0 (Token) | `module.token.pika_mint` |
-| `src/openfour/PikaMintMigrateModule.sol` | module, kind 4 (Migrate) | `module.migrate.pika_mint` |
-
-The Mint preset uses those three modules. Its vault, curve and trade slots are OpenFour's standard `VAULT_BASIC`,
-`CURVE_BONDING` and `TRADE_SIMPLE`, the same as Pika's live curve preset `1778027615737`. Its preset validator is the
-Mint factory (`PikaMintFactory`). The validator accepts only:
-
-- `saleAmount` 800,000,000 and `raiseAmount` 10,000 USDT;
-- empty vault / curve / trade / migrate / custom-data parameters;
-- `tokenParams` = `abi.encode(LaunchParams)` within the platform's bounds;
-- a token that is a clone of the bound implementation.
-
-The migrate module and the factory both refuse a creation whose first buy took more than 1,000 tokens. The factory
-also refuses one whose tokens are worth more than 1 USDT at the open price.
-
-`script/DeployPikaMintMainnet.s.sol` prints the addresses to register ("FOR FOUR.MEME" lines). Until the platform Safe
-has allowed the preset id (`PikaMintConfig.setPreset`), the factory refuses every creation.
+Since `v2.0.0` Mint mode is **standalone**. Up to `v1.3.0` its tokens were created through OpenFour Core with a preset
+that migrated at once; now `PikaMintFactory` creates them itself, and nothing here uses, or is registered with,
+OpenFour. A launch has no inner market: its whole supply goes to a fixed-price seed sale, and after the sale the token
+trades on its own PancakeSwap V2 pair against USDT, under the Mint market's rules.
 
 ## Lifecycle and fund flows
 
-1. **Creation.** OpenFour Core creates and initializes the token. The token module keeps the launch parameters. The
-   dust buy triggers the migration in the same transaction: the migrate module hands the whole supply of 1,000,000,000
-   tokens to the factory, which clones the launch's seed contract.
+1. **Creation.** The creator calls `PikaMintFactory.createLaunch(name, symbol, params, salt, deadline, signature)`. In
+   one transaction the factory clones the token with CREATE2 (EIP-1167), creates its empty PancakeSwap V2 pair, clones
+   the launch's seed contract and mints the whole supply of 1,000,000,000 tokens to it. It costs the creator gas only:
+   no fee, no approval, no first buy.
+   - The call needs the platform server's EIP-712 signature:
+     `Create(address creator,bytes32 salt,bytes32 launch,uint256 deadline)`, with
+     `launch = keccak256(abi.encode(name, symbol, params))` and `creator` the caller. The factory checks every
+     parameter range itself; the signature only decides who may create what.
+   - The token's address depends only on the factory, its token implementation and the salt. Pika's addresses end in
+     6666: the server searches such salts ahead of time and signs one into each creation. The contracts do not check
+     the ending.
+
 2. **Seed sale (`PikaMintSeed`).** A fixed-price sale with the launch's target (1,000 to 1,000,000 USDT) and base cap
    per address (10 USDT to 5% of the target). Each contribution needs the platform server's EIP-712 signature for the
    contributor, which also carries a cap and a weight; the contract clamps both (cap between the base and
@@ -102,31 +81,28 @@ has allowed the preset id (`PikaMintConfig.setPreset`), the factory refuses ever
 - **No contract has an admin path to user funds.**
   - Seed sale: refunds and claims never need a signature or an owner.
   - Mint, splitter and order book: no owner.
-  - Market and factory: their one-time binds are made by the deployer in the deployment run and cannot be repeated.
+  - Market: its one-time binds (liquidity contract, factory) are made by the deployer in the deployment run and cannot
+    be repeated. The factory has no owner, and the token implementation is deployed by its constructor.
 - **`PikaMintConfig` is owned by the platform treasury Safe** (2-of-3, `0xcc9C0956fF06efE7CA9F6B44fF68B2161C0Aa877`).
   The Safe can:
-  - set the quota signer and the platform fee recipient;
-  - allow preset ids;
+  - set the signer and the platform fee recipient;
   - narrow (never widen) the parameter bounds, for launches created afterwards;
   - pause new creations.
 
   The Safe reaches no launch's funds.
-- **Quota signer** (`0x5A04d41369262e75bCbdEC11B33A00762533cc32` for mainnet, an EOA held by the server). It decides
-  who may contribute to a seed sale and how many tickets a wallet may mint per day, within each launch's on-chain rules.
+- **Signer** (`0x5A04d41369262e75bCbdEC11B33A00762533cc32` for mainnet, an EOA held by the server). It decides which
+  launches are created, who may contribute to a seed sale and how many tickets a wallet may mint per day, within the
+  on-chain rules.
   It reaches no funds. The Safe can replace it.
 - **Keeper.** The platform's keeper pushes seed tokens and refunds, settles splitters and fills limit orders. Every
   one of these calls is open to anyone, and the contracts check the outcome, so the keeper holds no special role.
-- **OpenFour Registry owner (Four.meme).** Changing the Mint preset's token implementation would not reach existing
-  launches: the factory accepts only clones of the implementation bound at deployment.
 
 ## Repository layout
 
 | Path | Content |
 | --- | --- |
-| `src/` | All Mint contracts. `src/openfour/` holds the two OpenFour modules; `src/libraries/` the clone arguments, V2 arithmetic and fee math; `src/interfaces/` the launch parameter types. |
-| `openfour/` | OpenFour's public interfaces, `OpenFourTypes`, `OpenFourToken` and its OpenZeppelin 4.9.6 files, copied unchanged from `four-meme-community/openfour-docs` (MIT; see `openfour/README.md`). |
-| `pika/` | `PikaCodeBlob`, a library the token module shares with Pika's curve contracts. |
-| `script/` | `DeployPikaMintMainnet.s.sol` (the mainnet deployment, not broadcast yet) and `build_openfour.sh`. |
+| `src/` | All Mint contracts. `src/libraries/` holds the clone arguments, V2 arithmetic and fee math; `src/interfaces/` the launch parameter types. |
+| `script/` | `DeployPikaMintMainnet.s.sol` (the mainnet deployment, not broadcast yet). |
 | `test/` | Unit tests and BNB Chain mainnet fork tests (below). |
 | `lib/` | Git submodules at fixed commits: forge-std v1.12.0, OpenZeppelin Contracts v5.4.0. |
 
@@ -140,27 +116,38 @@ Requires Foundry and a BNB Chain mainnet RPC endpoint (any full node; the fork t
 ```bash
 git clone --recurse-submodules https://github.com/pika-meme/pika-contracts-mint.git
 cd pika-contracts-mint
-./script/build_openfour.sh          # the three OpenFour contracts under OpenFour's settings (out-openfour/)
 forge build
 RPC_URL=<bsc mainnet rpc> forge test
 ```
 
-Without `RPC_URL` the fork tests are skipped. `PIKA_FORK_BLOCK` pins the fork block. 108 tests, all passing at the
+Without `RPC_URL` the fork tests are skipped. `PIKA_FORK_BLOCK` pins the fork block. 105 tests, all passing at the
 tagged commit:
 
 | Test | What it covers |
 | --- | --- |
-| `PikaMintArgs.t.sol` | Clone immutable-argument encoding; the token module's published parameter schema against `abi.encode(LaunchParams)`. |
-| `PikaMintOpenFour.fork.t.sol` | Creation through the real OpenFour Core on a mainnet fork: address ending 6666, migration in the creation transaction, validator refusals, oversized or missing creation buys, only the recorded migrate module creating a launch. |
+| `PikaMintArgs.t.sol` | Clone immutable-argument encoding. |
+| `PikaMintCreation.fork.t.sol` | Creation: the address of a salt searched ahead (ending 6666), what is set up, every way a signature is refused (another creator, other parameters, expired, replayed, another signer), the pause, parameter refusals. |
 | `PikaMintLaunch.fork.t.sol` | Seed sale (signatures, caps, first come first served, oversubscription, refunds), opening, 登阶门票 Mint rules, rounds, expiry, tax settlement and dividends. |
 | `PikaMintMarket.fork.t.sol` | Market rules against the real PancakeSwap V2: buys, sales, liquidity, price limit, refused flash swaps and foreign venues, tax and fee. |
 | `PikaMintWarmup.fork.t.sol` | The launch's target and base cap, the warm-up (start on the hour, signed cap, one at a time, cancel and cooldown) and the weighted oversubscribed fill (examples and a fuzz test of its sum). |
 | `PikaMintOrdersLiquidity.fork.t.sol` | Limit orders (fill at or better than the limit, cancel, expiry refunds) and untaxed liquidity. |
-| `DeployPikaMintMainnet.fork.t.sol` | The mainnet deployment script: pre-flight refusals, deployment checks, registration as Four.meme would do it, the Safe allowing the preset, then a 登阶门票 and a plain Mint created through the real Core, opened and traded. |
+| `DeployPikaMintMainnet.fork.t.sol` | The mainnet deployment script: pre-flight refusals, deployment checks, then a 登阶门票 and a plain Mint created, opened and traded. |
 | `probe/V2Mechanics.fork.t.sol` | PancakeSwap V2 mechanics the market relies on. |
 
 ## Versions
 
+- **`v2.0.0`** (2026-12-12), standalone, no OpenFour:
+  - `PikaMintFactory.createLaunch(name, symbol, params, salt, deadline, signature)` replaces the creation through
+    OpenFour Core, its preset validator, the migrate module and the technical first buy. `LaunchCreated` carries
+    `creator`, `name` and `symbol`; `predictToken(salt)` is new; `coreRecord`, `validate`, `bindTokenImplementation`,
+    `isLaunchToken` and `CreationDust` are gone. The constructor takes six addresses and deploys the token
+    implementation itself.
+  - `PikaMintToken` no longer inherits `OpenFourToken`: a plain ERC20 with the same transfer rules, dividend ledger and
+    on-demand supply, initialized once by the factory.
+  - `PikaMintConfig` loses the preset list (`setPreset`, `presetAllowed`).
+  - `src/openfour/`, `openfour/`, `pika/` and `script/build_openfour.sh` are removed; one compiler setting for all
+    contracts (solc 0.8.26, cancun, 200 runs).
+  - The market, seed sale, ticket Mint, tax splitter, router, order book and liquidity contract keep their rules.
 - **`v1.3.0`** (2026-12-11), a configurable seed sale with an optional warm-up:
   - `LaunchParams` gains `seedTarget`, `capPerAddress` and `WarmupParams warmup` at the end (`abi.encode` is 35 words;
     the token module's schema lists 14 fields). The factory checks the target (1,000–1,000,000 USDT), the base cap
@@ -196,14 +183,11 @@ tagged commit:
 
 ## Deployments
 
-- **BNB Chain mainnet:** not deployed. Deployment waits for this review and the registration.
-- **BNB Chain testnet:** runs on Pika's own deployment of OpenFour on testnet (not Four.meme's), preset
-  `1778000000112`, quote a test USDT. Deployed from `v1.3.0`.
+- **BNB Chain mainnet:** not deployed.
+- **BNB Chain testnet:** quote a test USDT. Deployed from `v2.0.0`.
 
   | Contract | Address |
   | --- | --- |
-  | Factory | `0xF50454F7A2E3fAF230125a8a3a4e24BfECabcd80` |
-  | Market | `0xcE44DDBf94F9b9bfc00Fb9471Cb94f959D8B3219` |
-  | Token implementation | `0xe0B11C268c289C160515cE731b70D85cd1826A3d` |
-  | Token module | `0x4A942CaB461FE1b370dB3429cC812573753f3847` |
-  | Migrate module | `0x6F18264b7B156BC2cf740f84dF164Ad280BBcA31` |
+  | Factory | `0x99AAE08e05240093004dfb1F945cd0cf32207c9c` |
+  | Market | `0x84ce848D383EF8670C851A97210aE95785ab61C8` |
+  | Token implementation | `0xf99cC069e626A9f4d6a32AcC0e79b8fD67C9846f` |

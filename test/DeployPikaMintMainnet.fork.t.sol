@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.26;
 
-import { Test } from "forge-std/Test.sol";
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import { MessageHashUtils } from "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
-import { OpenFourTypes } from "openfour/libraries/OpenFourTypes.sol";
+import { MintCreate } from "./helpers/MintCreate.sol";
 import { DeployPikaMintMainnet } from "../script/DeployPikaMintMainnet.s.sol";
 import { PikaMintConfig, Bounds } from "../src/PikaMintConfig.sol";
 import { PikaMintFactory } from "../src/PikaMintFactory.sol";
@@ -15,52 +13,20 @@ import { PikaMintTaxSplitter } from "../src/PikaMintTaxSplitter.sol";
 import { PikaMintToken } from "../src/PikaMintToken.sol";
 import { LaunchParams, StairParams, TaxSplit } from "../src/interfaces/IPikaMintLaunch.sol";
 
-interface IMintDeployCoreT {
-    function signer() external view returns (address);
-    function createToken(bytes memory createArgs, bytes memory signature) external payable returns (address token);
-}
-
-interface IMintDeployRegistryT {
-    function owner() external view returns (address);
-    function createDeployer() external view returns (address);
-    function getPreset(uint256 presetId) external view returns (OpenFourTypes.Preset memory);
-    function upsertModule(
-        bytes32 moduleKey,
-        address implementation,
-        uint8 kind,
-        OpenFourTypes.ModuleMetadata calldata metadata,
-        bool active
-    ) external;
-    function upsertTokenImpl(bytes32 tokenImplId, address implementation, string calldata version) external;
-    function upsertPreset(OpenFourTypes.Preset calldata preset) external;
-}
-
-interface IMintDeployOpenFourTokenT {
-    function tokenPhase() external view returns (OpenFourTypes.Phase);
-}
-
 /// @notice The Mint mainnet deployment script (script/DeployPikaMintMainnet.s.sol) on a BNB Chain mainnet fork: its
-///         pre-flight refusals, the deployment and its checks, then Four.meme's part as the script logs it (pranked
-///         as the Registry owner, with Core's creation signer swapped for a test key), the Safe's `setPreset`, and a
-///         登阶门票 and a plain Mint created through the real OpenFour Core with the server's dust buy, opened and
-///         traded. Needs `script/build_openfour.sh` first and `RPC_URL` (a mainnet node).
-contract DeployPikaMintMainnetForkTest is Test {
-    IMintDeployCoreT constant CORE = IMintDeployCoreT(0xebe7b6C1089D9F72aD07f34E36d898e44E5e27f3);
-    IMintDeployRegistryT constant REGISTRY = IMintDeployRegistryT(0x912CEf0C3aE9Ab6eB3Ec87cab69371cFb317Ab94);
+///         pre-flight refusals, the deployment and its checks, then a 登阶门票 and a plain Mint created under the
+///         server's signature, opened and traded. Needs `RPC_URL` (a mainnet node).
+contract DeployPikaMintMainnetForkTest is MintCreate {
     address constant USDT = 0x55d398326f99059fF775485246999027B3197955;
     address constant SAFE = 0xcc9C0956fF06efE7CA9F6B44fF68B2161C0Aa877;
     uint256 constant SUPPLY = 1_000_000_000e18;
-    /// @dev A preset id for the fork (Four.meme picks the real one).
-    uint256 constant PRESET = 1_778_027_777_042;
 
     DeployPikaMintMainnet script;
     address deployer = makeAddr("mint-deployer");
     address creator = makeAddr("mint-creator");
     address treasury = makeAddr("treasuryWallet");
-    uint256 coreSignerKey = 0xC0DE5161;
     /// @dev A fresh key: the short test keys' addresses carry EIP-7702 delegations on mainnet.
     uint256 quotaKey = uint256(keccak256("pika mint mainnet quota signer"));
-    uint256 requestId = 990_000;
 
     function setUp() public {
         string memory rpc = vm.envOr("RPC_URL", string(""));
@@ -133,10 +99,10 @@ contract DeployPikaMintMainnetForkTest is Test {
     }
 
     // -----------------------------------------------------------------------------------------------------------------
-    // Deployment, Four.meme's listing, the Safe, launches through the real Core
+    // Deployment, launches of both kinds
     // -----------------------------------------------------------------------------------------------------------------
 
-    function test_deploy_listed_launchesBothKinds() public {
+    function test_deploy_launchesBothKinds() public {
         DeployPikaMintMainnet.Deployment memory d = script.deploy(_config());
         PikaMintConfig config = d.config;
         PikaMintFactory factory = d.factory;
@@ -147,50 +113,32 @@ contract DeployPikaMintMainnetForkTest is Test {
         assertEq(config.signer(), vm.addr(quotaKey));
         vm.startPrank(deployer);
         vm.expectRevert(PikaMintConfig.Unauthorized.selector);
-        config.setPreset(PRESET, true);
+        config.setCreationPaused(true);
         vm.expectRevert(PikaMintMarket.Unauthorized.selector);
         d.market.bindFactory(address(config));
         vm.expectRevert(PikaMintMarket.Unauthorized.selector);
         d.market.bindLiquidity(address(d.liquidity));
-        vm.expectRevert(PikaMintFactory.Unauthorized.selector);
-        factory.bindTokenImplementation(d.tokenImpl);
         vm.stopPrank();
+        assertEq(factory.tokenImplementation(), d.tokenImpl);
 
-        // Four.meme lists what the script logged.
-        _listAsFourMeme(d);
-        _swapCoreSigner();
-        deal(USDT, creator, 1e18);
-        vm.prank(creator);
-        IERC20(USDT).approve(address(CORE), type(uint256).max);
-
-        // Until the Safe accepts the preset, the factory refuses the creation.
-        bytes32 salt = _mine6666(d.tokenImpl);
-        _expectCreateRevert(_stairParams(), salt, abi.encodeWithSelector(PikaMintFactory.InvalidLaunch.selector, "preset"));
-        vm.prank(SAFE);
-        config.setPreset(PRESET, true);
-
-        _launchStair(d, salt);
+        _launchStair(d);
         _launchPlain(d);
     }
 
-    /// @dev 登阶门票: created with the server's dust buy, migrated in the same transaction, opened, traded, a ticket.
-    function _launchStair(DeployPikaMintMainnet.Deployment memory d, bytes32 salt) private {
+    /// @dev 登阶门票: created, opened, traded, a ticket.
+    function _launchStair(DeployPikaMintMainnet.Deployment memory d) private {
         PikaMintFactory factory = d.factory;
         uint256 safeBefore = IERC20(USDT).balanceOf(SAFE);
-        address token = _create(_stairParams(), salt);
-        assertEq(uint160(token) & 0xffff, 0x6666, "address ends in 6666");
-        assertEq(uint8(IMintDeployOpenFourTokenT(token).tokenPhase()), uint8(OpenFourTypes.Phase.Migrated));
-        uint256 dust = IERC20(USDT).balanceOf(SAFE) - safeBefore;
-        assertGt(dust, 0, "the dust buy's quote reached the platform recipient");
-        assertLe(dust, script.CREATION_DUST_BUY());
-        PikaMintSeed seed = PikaMintSeed(factory.seedOf(token));
-        assertGe(IERC20(token).balanceOf(address(seed)), SUPPLY - 1e18, "the supply but a speck is the seed's");
+        (PikaMintToken launched, PikaMintSeed seed) = _createLaunchAs(factory, quotaKey, creator, _stairParams());
+        address token = address(launched);
+        assertEq(IERC20(USDT).balanceOf(SAFE), safeBefore, "a creation costs nothing but gas");
+        assertEq(IERC20(token).balanceOf(address(seed)), SUPPLY, "the whole supply is the seed's");
         _fill(seed, "s");
         seed.open();
         seed.distribute(100);
         assertEq(IERC20(token).totalSupply() + PikaMintToken(token).mintable(), SUPPLY);
         assertApproxEqAbs(
-            IERC20(USDT).balanceOf(SAFE) - safeBefore - dust, 400e18, 1e15, "20% of the 2,000 treasury share"
+            IERC20(USDT).balanceOf(SAFE) - safeBefore, 400e18, 1e15, "20% of the 2,000 treasury share"
         );
 
         address u = makeAddr("u");
@@ -215,8 +163,8 @@ contract DeployPikaMintMainnetForkTest is Test {
         LaunchParams memory plain = _stairParams();
         plain.stair = false;
         plain.openPriceE18 = d.factory.plainPriceE18(10_000e18, plain.treasuryBps);
-        address plainToken = _create(plain, bytes32(uint256(7)));
-        PikaMintSeed plainSeed = PikaMintSeed(d.factory.seedOf(plainToken));
+        (PikaMintToken launched, PikaMintSeed plainSeed) = _createLaunchAs(d.factory, quotaKey, creator, plain);
+        address plainToken = address(launched);
         _fill(plainSeed, "p");
         plainSeed.open();
         plainSeed.distribute(100);
@@ -227,35 +175,6 @@ contract DeployPikaMintMainnetForkTest is Test {
     // -----------------------------------------------------------------------------------------------------------------
     // Helpers
     // -----------------------------------------------------------------------------------------------------------------
-
-    /// @dev Four.meme's part, as the script logs it: the tags and kinds, the live Pika preset's vault, curve and trade,
-    ///      the Mint factory as validator, OWNER_SAFE as author.
-    function _listAsFourMeme(DeployPikaMintMainnet.Deployment memory d) private {
-        OpenFourTypes.Preset memory p = REGISTRY.getPreset(script.PIKA_CURVE_PRESET());
-        vm.startPrank(REGISTRY.owner());
-        REGISTRY.upsertTokenImpl(keccak256(bytes(script.TOKEN_IMPL_TAG())), d.tokenImpl, "1.0.0");
-        _module(script.TOKEN_MODULE_TAG(), d.tokenModule, script.TOKEN_MODULE_KIND());
-        _module(script.MIGRATE_MODULE_TAG(), d.migrateModule, script.MIGRATE_MODULE_KIND());
-        p.id = PRESET;
-        p.name = "Pika Mint";
-        p.description = "Pika Mint";
-        p.version = "1.0.0";
-        p.active = true;
-        p.createEnabled = true;
-        p.validator = address(d.factory);
-        p.tokenModuleId = keccak256(bytes(script.TOKEN_MODULE_TAG()));
-        p.migrateModuleId = keccak256(bytes(script.MIGRATE_MODULE_TAG()));
-        p.tokenImplId = keccak256(bytes(script.TOKEN_IMPL_TAG()));
-        p.customDataId = bytes32(0);
-        p.author = SAFE;
-        REGISTRY.upsertPreset(p);
-        vm.stopPrank();
-    }
-
-    function _module(string memory tag, address impl, uint8 kind) private {
-        bytes32 id = keccak256(bytes(tag));
-        REGISTRY.upsertModule(id, impl, kind, OpenFourTypes.ModuleMetadata(id, "1.0.0", tag, "Pika", SAFE, 0), true);
-    }
 
     function _stairParams() private view returns (LaunchParams memory p) {
         p.treasuryWallet = treasury;
@@ -284,41 +203,6 @@ contract DeployPikaMintMainnetForkTest is Test {
         });
     }
 
-    /// @dev What the server asks Four.meme's creation API for: the fixed curve, empty module parameters, the dust buy.
-    function _args(LaunchParams memory p, bytes32 salt) private returns (bytes memory) {
-        OpenFourTypes.CreateTokenArgs memory a;
-        a.requestId = ++requestId;
-        a.presetId = PRESET;
-        a.validTimestamp = block.timestamp + 15 minutes;
-        a.presaleQuote = script.CREATION_DUST_BUY();
-        a.initParams.name = "Mint Mainnet";
-        a.initParams.symbol = "MMAIN";
-        a.initParams.tokenUri = "https://static.four.meme/token-info/bsc/0.json";
-        a.initParams.maxSupply = SUPPLY;
-        a.initParams.saleAmount = 800_000_000e18;
-        a.initParams.raiseAmount = 10_000e18;
-        a.initParams.quoteAsset = USDT;
-        a.initParams.tokenSalt = salt;
-        a.initParams.tokenParams = abi.encode(p);
-        return abi.encode(a);
-    }
-
-    function _create(LaunchParams memory p, bytes32 salt) private returns (address token) {
-        bytes memory createArgs = _args(p, salt);
-        bytes memory sig = _sig(createArgs);
-        vm.prank(creator);
-        token = CORE.createToken(createArgs, sig);
-    }
-
-    function _expectCreateRevert(LaunchParams memory p, bytes32 salt, bytes memory reason) private {
-        bytes memory createArgs = _args(p, salt);
-        bytes memory sig = _sig(createArgs);
-        vm.prank(creator);
-        vm.expectRevert(reason);
-        CORE.createToken(createArgs, sig);
-        --requestId;
-    }
-
     function _fill(PikaMintSeed seed, string memory tag) private {
         for (uint256 i; i < 100; ++i) {
             address a = makeAddr(string.concat(tag, vm.toString(i)));
@@ -330,25 +214,6 @@ contract DeployPikaMintMainnetForkTest is Test {
             seed.contribute(100e18, 0, 10_000, until, permit);
             vm.stopPrank();
         }
-    }
-
-    function _sig(bytes memory createArgs) private view returns (bytes memory) {
-        bytes32 digest =
-            keccak256(abi.encodePacked("createOpenFourToken", block.chainid, creator, keccak256(createArgs)));
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(coreSignerKey, MessageHashUtils.toEthSignedMessageHash(digest));
-        return abi.encodePacked(r, s, v);
-    }
-
-    function _mine6666(address tokenImpl) private view returns (bytes32 salt) {
-        bytes32 codeHash = keccak256(
-            abi.encodePacked(hex"3d602d80600a3d3981f3363d3d373d3d3d363d73", tokenImpl, hex"5af43d82803e903d91602b57fd5bf3")
-        );
-        address createDeployer = REGISTRY.createDeployer();
-        for (uint256 i; i < 2_000_000; ++i) {
-            salt = keccak256(abi.encode("pika-mint-mainnet-6666", i));
-            if (uint160(vm.computeCreate2Address(salt, codeHash, createDeployer)) & 0xffff == 0x6666) return salt;
-        }
-        revert("no 6666 salt found");
     }
 
     function _seedPermit(PikaMintSeed seed, address account, uint256 until) private view returns (bytes memory) {
@@ -378,25 +243,5 @@ contract DeployPikaMintMainnetForkTest is Test {
         );
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(quotaKey, keccak256(abi.encodePacked("\x19\x01", domain, structHash)));
         return abi.encodePacked(r, s, v);
-    }
-
-    /// @dev Finds the storage word `signer()` reads and replaces the address in it with the test signer.
-    function _swapCoreSigner() private {
-        address current = CORE.signer();
-        vm.record();
-        CORE.signer();
-        (bytes32[] memory reads,) = vm.accesses(address(CORE));
-        address next = vm.addr(coreSignerKey);
-        for (uint256 i; i < reads.length; ++i) {
-            bytes32 word = vm.load(address(CORE), reads[i]);
-            for (uint256 shift; shift <= 96; shift += 8) {
-                if (address(uint160(uint256(word) >> shift)) != current) continue;
-                uint256 mask = uint256(type(uint160).max) << shift;
-                vm.store(address(CORE), reads[i], bytes32((uint256(word) & ~mask) | (uint256(uint160(next)) << shift)));
-                assertEq(CORE.signer(), next, "signer swapped");
-                return;
-            }
-        }
-        revert("Core signer slot not found");
     }
 }

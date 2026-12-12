@@ -3,9 +3,7 @@ pragma solidity ^0.8.26;
 
 import { Test } from "forge-std/Test.sol";
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import { Clones } from "@openzeppelin/contracts/proxy/Clones.sol";
-import { OpenFourToken } from "openfour/token/OpenFourToken.sol";
-import { OpenFourTypes } from "openfour/libraries/OpenFourTypes.sol";
+import { MintCreate } from "./helpers/MintCreate.sol";
 import { PikaMintMarket } from "../src/PikaMintMarket.sol";
 import { PikaMintToken } from "../src/PikaMintToken.sol";
 import { PikaMintConfig } from "../src/PikaMintConfig.sol";
@@ -19,25 +17,21 @@ import { LaunchParams, StairParams, TaxSplit, WarmupParams } from "../src/interf
 /// @notice 需求 3.14 (V3.0.11 R3): a configurable seed target and base cap, the optional warm-up (the seed's start
 ///         fixed at creation, the creator's cancel, one warm-up at a time per creator) and the signed cap and weight
 ///         of a warm-up's contributors, with the weighted fill of an oversubscribed raise. Against the real PancakeSwap
-///         V2 on a BNB Chain mainnet fork; the test contract stands in for OpenFour Core as in PikaMintLaunch.
+///         V2 on a BNB Chain mainnet fork.
 /// @dev Skipped without RPC_URL; PIKA_FORK_BLOCK pins a block.
-contract PikaMintWarmupForkTest is Test {
+contract PikaMintWarmupForkTest is MintCreate {
     IMintV2Factory constant V2_FACTORY = IMintV2Factory(0xcA143Ce32Fe78f1f7019d7d551a6402fC5350c73);
     address constant USDT = 0x55d398326f99059fF775485246999027B3197955;
     uint256 constant SUPPLY = 1_000_000_000e18;
-    uint256 constant PRESET = 7_777;
 
     PikaMintConfig config;
     PikaMintMarket market;
     PikaMintFactory factory;
-    PikaMintToken tokenImpl;
     uint256 signerKey = 0xA11CE;
     address platform = makeAddr("platform");
     address treasury = makeAddr("treasuryWallet");
     address creator = makeAddr("creator");
 
-    LaunchParams private pendingParams;
-    address private pendingToken;
     address private pendingCreator;
     uint256 private nonce;
 
@@ -57,15 +51,11 @@ contract PikaMintWarmupForkTest is Test {
             market,
             config,
             USDT,
-            address(this),
             address(seedImpl),
             address(new PikaStairMint(market)),
             address(new PikaMintTaxSplitter(market))
         );
         market.bindFactory(address(factory));
-        config.setPreset(PRESET, true);
-        tokenImpl = new PikaMintToken(address(market), address(factory));
-        factory.bindTokenImplementation(address(tokenImpl));
     }
 
     // -----------------------------------------------------------------------------------------------------------
@@ -439,44 +429,14 @@ contract PikaMintWarmupForkTest is Test {
     }
 
     function _expectCreateFails(LaunchParams memory p, string memory reason) private {
-        PikaMintToken token = _newToken();
-        token.transfer(address(factory), SUPPLY);
-        pendingParams = p;
-        pendingToken = address(token);
-        vm.expectRevert(abi.encodeWithSelector(PikaMintFactory.InvalidLaunch.selector, reason));
-        factory.createLaunch(address(token));
+        _expectCreateReverts(
+            factory, signerKey, creator, p, abi.encodeWithSelector(PikaMintFactory.InvalidLaunch.selector, reason)
+        );
     }
 
     function _launch(LaunchParams memory p) private returns (PikaMintToken token, PikaMintSeed seed) {
-        token = _newToken();
-        token.transfer(address(factory), SUPPLY);
-        pendingParams = p;
-        pendingToken = address(token);
-        seed = PikaMintSeed(factory.createLaunch(address(token)));
+        (token, seed) = _createLaunchAs(factory, signerKey, creator, p);
         assertEq(seed.creator(), creator);
-    }
-
-    function _newToken() private returns (PikaMintToken token) {
-        token = PikaMintToken(Clones.clone(address(tokenImpl)));
-        token.initialize(
-            OpenFourToken.InitArgs({
-                requestId: ++nonce,
-                name: "Warm Launch",
-                symbol: "WRM",
-                vault: address(this),
-                maxSupply: SUPPLY,
-                tokenUri: "",
-                curveModule: makeAddr("curve"),
-                tradeModule: makeAddr("trade"),
-                migrateModule: makeAddr("migrate"),
-                tokenModule: makeAddr("tokenModule"),
-                customDataModule: address(0),
-                creator: creator,
-                quoteAsset: USDT,
-                tokenParams: "",
-                tokenImplVersion: "test"
-            })
-        );
     }
 
     function _contribute(PikaMintSeed seed, string memory name, uint256 amount, uint256 cap, uint256 weight)
@@ -516,28 +476,4 @@ contract PikaMintWarmupForkTest is Test {
         deal(USDT, a, amount);
     }
 
-    // -----------------------------------------------------------------------------------------------------------
-    // OpenFour Core and the token module, as the factory reads them
-    // -----------------------------------------------------------------------------------------------------------
-
-    function tokens(address t) external view {
-        OpenFourTypes.RuntimeConfig memory r;
-        r.creator = creator;
-        r.presetId = PRESET;
-        r.token = t;
-        r.maxSupply = SUPPLY;
-        r.quoteAsset = USDT;
-        r.vault = address(this);
-        r.migrateModule = address(this);
-        r.tokenModule = address(this);
-        r.exists = t == pendingToken;
-        bytes memory enc = abi.encode(r);
-        assembly ("memory-safe") {
-            return(add(enc, 0x40), sub(mload(enc), 0x20))
-        }
-    }
-
-    function getInitParams() external view returns (bytes memory) {
-        return abi.encode(pendingParams);
-    }
 }

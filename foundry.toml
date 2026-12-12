@@ -1,6 +1,4 @@
-# Pika Mint mode. Default profile: solc 0.8.26, cancun. The three contracts registered with OpenFour
-# (PikaMintToken, PikaMintTokenModule, PikaMintMigrateModule) are also built under OpenFour's settings (solc 0.8.24,
-# paris, via-IR, 200 runs) by script/build_openfour.sh; the deployment script deploys those three from that build.
+# Pika Mint mode (solc 0.8.26, cancun).
 [profile.default]
 src = "src"
 test = "test"
@@ -15,16 +13,12 @@ optimizer_runs = 200
 remappings = [
     "forge-std/=lib/forge-std/src/",
     "@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/",
-    "openfour/=openfour/",
-    "pika/=pika/",
 ]
 # Every call a test makes runs as its own transaction, as on chain (the contracts' transient-storage reentrancy guards
 # and per-transaction checks would otherwise see a whole test as one transaction).
 isolate = true
-# The deploy scripts read the OpenFour-settings build (script/build_openfour.sh) and write the deployment record.
+# The deploy scripts write the deployment record.
 fs_permissions = [
-    { access = "read", path = "out-openfour" },
-    { access = "read", path = "src" },
     { access = "read-write", path = "deployments" },
 ]
 

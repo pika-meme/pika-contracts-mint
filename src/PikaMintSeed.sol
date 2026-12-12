@@ -57,7 +57,7 @@ interface IStairForSeed {
 ///        mints on demand: R28-30). What oversubscription leaves unfilled stays here for its owners.
 ///      A plain Mint's price is fixed by its treasury share so that a full raise hands out the whole 1B (R28-29:
 ///      contributors' tokens + pool tokens = 1B); the pool then gets what is left after the contributors' tokens if
-///      that is a little less (the creation's first buy took a few tokens), opening a hair above the open price.
+///      that is a little less (the price is rounded down), opening a hair above the open price.
 ///      - No threshold by the deadline, or no opening within `OPEN_GRACE` after it whatever the reason: every
 ///        contributor gets their USDT back in full.
 ///      - Tokens and refunds are pushed in batches by anyone (the platform keeper); a recipient that cannot receive is
@@ -206,7 +206,7 @@ contract PikaMintSeed is EIP712, ReentrancyGuardTransient {
         return uint64(seedStart() + Args.param(Args.P_DURATION_DAYS, 4) * 1 days);
     }
 
-    /// @notice The launch's creator (OpenFour Core's record), who alone may cancel it during the warm-up.
+    /// @notice The launch's creator (who called the factory), who alone may cancel it during the warm-up.
     function creator() public view returns (address) {
         return Args.addressAt(A_CREATOR);
     }

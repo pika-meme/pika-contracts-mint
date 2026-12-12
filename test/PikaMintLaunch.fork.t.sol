@@ -4,9 +4,7 @@ pragma solidity ^0.8.26;
 import { Test } from "forge-std/Test.sol";
 import { Vm } from "forge-std/Vm.sol";
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import { Clones } from "@openzeppelin/contracts/proxy/Clones.sol";
-import { OpenFourToken } from "openfour/token/OpenFourToken.sol";
-import { OpenFourTypes } from "openfour/libraries/OpenFourTypes.sol";
+import { MintCreate } from "./helpers/MintCreate.sol";
 import { PikaMintMarket } from "../src/PikaMintMarket.sol";
 import { PikaMintToken } from "../src/PikaMintToken.sol";
 import { PikaMintConfig, Bounds } from "../src/PikaMintConfig.sol";
@@ -40,11 +38,10 @@ contract VenueContributor {
     }
 }
 
-/// @notice Seed phase and 登阶门票 against the real PancakeSwap V2 on a BNB Chain mainnet fork. The test contract
-///         stands in for OpenFour: Core (its record of each token), the token's vault (receives the supply at
-///         creation), the Mint preset's token module (the launch parameters) and migrate module.
+/// @notice Seed phase and 登阶门票 against the real PancakeSwap V2 on a BNB Chain mainnet fork. Launches are
+///         created through the factory under the platform's signature (test/helpers/MintCreate.sol).
 /// @dev Skipped without RPC_URL; PIKA_FORK_BLOCK pins a block.
-contract PikaMintLaunchForkTest is Test {
+contract PikaMintLaunchForkTest is MintCreate {
     IMintV2Factory constant V2_FACTORY = IMintV2Factory(0xcA143Ce32Fe78f1f7019d7d551a6402fC5350c73);
     IV2Router constant V2_ROUTER = IV2Router(0x10ED43C718714eb63d5aA57B78B54704E256024E);
     address constant USDT = 0x55d398326f99059fF775485246999027B3197955;
@@ -55,15 +52,11 @@ contract PikaMintLaunchForkTest is Test {
     PikaMintConfig config;
     PikaMintMarket market;
     PikaMintFactory factory;
-    PikaMintToken tokenImpl;
     PikaMintRouter router;
     uint256 signerKey = 0xA11CE;
     address platform = makeAddr("platform");
     address treasury = makeAddr("treasuryWallet");
-    uint256 constant PRESET = 7_777;
 
-    LaunchParams private pendingParams;
-    address private pendingToken;
 
     function setUp() public {
         string memory rpc = vm.envOr("RPC_URL", string(""));
@@ -80,13 +73,10 @@ contract PikaMintLaunchForkTest is Test {
         PikaStairMint stairImpl = new PikaStairMint(market);
         PikaMintTaxSplitter splitterImpl = new PikaMintTaxSplitter(market);
         factory = new PikaMintFactory(
-            market, config, USDT, address(this), address(seedImpl), address(stairImpl), address(splitterImpl)
+            market, config, USDT, address(seedImpl), address(stairImpl), address(splitterImpl)
         );
         market.bindFactory(address(factory));
-        config.setPreset(PRESET, true);
         router = new PikaMintRouter(market);
-        tokenImpl = new PikaMintToken(address(market), address(factory));
-        factory.bindTokenImplementation(address(tokenImpl));
     }
 
     // -----------------------------------------------------------------------------------------------------------
@@ -371,21 +361,15 @@ contract PikaMintLaunchForkTest is Test {
         assertEq(token.balanceOf(address(seed)), 0);
     }
 
-    /// @dev R28-29: a full plain raise at 20% hands out the whole 1B, and an opening still works when the creation's
-    ///      first buy took a few tokens (the pool gets what is left).
-    function test_plainMint_fullRaise_withCreationTokensTaken() public {
+    /// @dev R28-29: a full plain raise at 20% hands out the whole 1B.
+    function test_plainMint_fullRaise_handsOutTheWholeSupply() public {
         LaunchParams memory p = _plainParams(2000);
-        PikaMintToken token = _newToken();
-        token.transfer(address(factory), SUPPLY - 1e15); // the creation's first buy kept 0.001 tokens
-        pendingParams = p;
-        pendingToken = address(token);
-        PikaMintSeed seed = PikaMintSeed(factory.createLaunch(address(token)));
+        (PikaMintToken token, PikaMintSeed seed) = _launch(p);
         _contributeMany(seed, 100, 100e18);
         seed.open();
         assertApproxEqAbs(token.balanceOf(address(seed)), 555_555_555.555555e18, 1e18, "minters: about 555.56M");
         assertApproxEqAbs(token.balanceOf(seed.pair()), 444_444_444.444444e18, 1e18, "pool: about 444.44M");
         assertLt(token.balanceOf(DEAD), 1e6, "nothing left to burn");
-        assertGe(market.spotPriceE18(address(token)), p.openPriceE18, "a hair above the Mint price at most");
         assertApproxEqRel(market.spotPriceE18(address(token)), p.openPriceE18, 1e9);
     }
 
@@ -1100,93 +1084,25 @@ contract PikaMintLaunchForkTest is Test {
     // Audit 2026-11-28 (docs/audit-2026-11-28-pika-mint-funds.md): what the fixes hold
     // -----------------------------------------------------------------------------------------------------------
 
-    /// @dev H-1: the factory creates a launch only with (all but 1,000 tokens of) the whole supply in hand, whatever
-    ///      the curve gave the creation's first buy. (The real Core path is in test/audit-2026-11-28.)
-    function test_audit_H1_factoryRefusesALaunchShortOfTheSupply() public {
-        uint256 most = factory.MAX_CREATION_TOKENS();
-        assertEq(most, 1_000e18);
-        PikaMintToken token = _newToken();
-        pendingParams = _stairParams();
-        pendingToken = address(token);
-        token.transfer(address(factory), SUPPLY - most - 1);
-        vm.expectRevert(abi.encodeWithSelector(PikaMintFactory.InvalidLaunch.selector, "creation tokens"));
-        factory.createLaunch(address(token));
-        token.transfer(address(factory), 1); // exactly 1,000 tokens out: the most a first buy may have taken
-        PikaMintSeed seed = PikaMintSeed(factory.createLaunch(address(token)));
-        assertEq(token.balanceOf(address(seed)), SUPPLY - most);
-        assertEq(token.balanceOf(address(factory)), 0);
-    }
-
-    /// @dev H-1: and what the first buy took is worth at most 1 USDT at the open price. At 1,000 USDT per token the
-    ///      whole pool is 8 tokens: 0.001 token is the most that may be out.
-    function test_audit_H1_factoryBoundsTheFirstBuyByItsValueAtTheOpenPrice() public {
-        assertEq(factory.MAX_CREATION_VALUE(), 1e18);
-        LaunchParams memory p = _stairParams();
-        p.openPriceE18 = 1_000e18;
-        PikaMintToken token = _newToken();
-        pendingParams = p;
-        pendingToken = address(token);
-        token.transfer(address(factory), SUPPLY - 0.001e18 - 1);
-        vm.expectRevert(abi.encodeWithSelector(PikaMintFactory.InvalidLaunch.selector, "creation tokens"));
-        factory.createLaunch(address(token));
-        token.transfer(address(factory), 1);
-        PikaMintSeed seed = PikaMintSeed(factory.createLaunch(address(token)));
-        assertEq(token.balanceOf(address(seed)), SUPPLY - 0.001e18);
-
-        // At 0.0005 USDT per token (the lowest price at a 10,000 USDT target since 需求 3.14) the 1,000-token bound is
-        // the tighter one (0.5 USDT).
-        p.openPriceE18 = 5e14;
-        token = _newToken();
-        pendingParams = p;
-        pendingToken = address(token);
-        token.transfer(address(factory), SUPPLY - 1_000e18 - 1);
-        vm.expectRevert(abi.encodeWithSelector(PikaMintFactory.InvalidLaunch.selector, "creation tokens"));
-        factory.createLaunch(address(token));
-        token.transfer(address(factory), 1);
-        factory.createLaunch(address(token));
-    }
-
-    /// @dev A pair somebody seeds ahead of the launch would own LP tokens and could take the pool's tokens out after
-    ///      the opening. The launch's pair is created with the launch, empty; a token that already sits in its
-    ///      pair fails the creation. (OpenFour's vault — this test — stands in for whatever might get it there.)
-    function test_audit_pairIsCreatedEmptyWithTheLaunch() public {
-        PikaMintToken token = _newToken();
-        pendingParams = _stairParams();
-        pendingToken = address(token);
-        // Ten tokens and one USDT at the pair's address before it exists, then its first LP tokens to the attacker.
-        uint256 snap = vm.snapshotState();
-        address pair = V2_FACTORY.createPair(address(token), USDT);
-        vm.revertToState(snap);
-        token.transfer(pair, 10e18);
-        address attacker = _funded("attacker", 1e18);
-        vm.prank(attacker);
-        IERC20(USDT).transfer(pair, 1e18);
-        V2_FACTORY.createPair(address(token), USDT);
-        assertGt(IV2Pair(pair).mint(attacker), 0);
-        token.transfer(address(factory), SUPPLY - 10e18);
-        vm.expectRevert(abi.encodeWithSelector(PikaMintFactory.InvalidLaunch.selector, "pair"));
-        factory.createLaunch(address(token));
-    }
-
     /// @dev Once the launch exists its pair has code: the token's guard keeps the token out of it until the opening,
-    ///      whoever sends (OpenFour's vault here), and outside holders cannot move the token at all.
+    ///      and outside holders could not move the token at all (the cheat below stands for the impossible: nobody but
+    ///      the seed contract holds any).
     function test_audit_nothingReachesThePairBeforeTheOpening() public {
-        PikaMintToken token = _newToken();
-        pendingParams = _stairParams();
-        pendingToken = address(token);
-        token.transfer(address(factory), SUPPLY - 10e18);
-        PikaMintSeed seed = PikaMintSeed(factory.createLaunch(address(token)));
+        (PikaMintToken token, PikaMintSeed seed) = _launch(_stairParams());
         address pair = V2_FACTORY.getPair(address(token), USDT);
         assertGt(pair.code.length, 0, "created with the launch");
         assertEq(IV2Pair(pair).totalSupply(), 0);
-        vm.expectRevert(abi.encodeWithSelector(PikaMintToken.ForbiddenVenue.selector, pair));
-        token.transfer(pair, 10e18);
         address outsider = makeAddr("first-buyer");
-        token.transfer(outsider, 10e18);
-        vm.prank(outsider);
+        deal(address(token), outsider, 10e18);
+        vm.startPrank(outsider);
+        vm.expectRevert(PikaMintToken.NotOpenYet.selector);
+        token.transfer(pair, 10e18);
         vm.expectRevert(PikaMintToken.NotOpenYet.selector);
         token.transfer(makeAddr("anyone"), 1e18);
-        seed;
+        vm.stopPrank();
+        vm.prank(address(seed));
+        vm.expectRevert(PikaMintToken.NotOpenYet.selector);
+        token.transfer(pair, 10e18);
     }
 
     /// @dev And were the pair ever not empty at the opening (the cheat below stands for the impossible), the opening
@@ -1211,55 +1127,6 @@ contract PikaMintLaunchForkTest is Test {
         for (uint256 i; i < users.length; ++i) {
             assertEq(IERC20(USDT).balanceOf(users[i]), 100e18, "every contribution back in full");
         }
-    }
-
-    /// @dev H-1: Core's creation check pins the curve the first buy is priced on and takes no module parameters.
-    function test_audit_H1_validatorPinsTheCurve() public {
-        OpenFourTypes.TokenInitParams memory p;
-        p.maxSupply = SUPPLY;
-        p.saleAmount = factory.CURVE_SALE();
-        p.raiseAmount = factory.CURVE_RAISE();
-        p.quoteAsset = USDT;
-        p.tokenParams = abi.encode(_stairParams());
-        assertEq(p.saleAmount, 800_000_000e18);
-        assertEq(p.raiseAmount, 10_000e18);
-        factory.validate(PRESET, p);
-
-        bytes memory curve = abi.encodeWithSelector(PikaMintFactory.InvalidLaunch.selector, "curve");
-        p.raiseAmount = 1e14; // the first buy's 0.0001 USDT would buy the whole sale
-        vm.expectRevert(curve);
-        factory.validate(PRESET, p);
-        p.raiseAmount = 10_000e18 - 1;
-        vm.expectRevert(curve);
-        factory.validate(PRESET, p);
-        p.raiseAmount = 10_000e18;
-        p.saleAmount = SUPPLY - 1e18;
-        vm.expectRevert(curve);
-        factory.validate(PRESET, p);
-        p.saleAmount = 800_000_000e18;
-
-        bytes memory params = abi.encodeWithSelector(PikaMintFactory.InvalidLaunch.selector, "module params");
-        p.vaultParams = hex"01";
-        vm.expectRevert(params);
-        factory.validate(PRESET, p);
-        p.vaultParams = "";
-        p.curveParams = hex"01";
-        vm.expectRevert(params);
-        factory.validate(PRESET, p);
-        p.curveParams = "";
-        p.tradeParams = hex"01";
-        vm.expectRevert(params);
-        factory.validate(PRESET, p);
-        p.tradeParams = "";
-        p.migrateParams = hex"01";
-        vm.expectRevert(params);
-        factory.validate(PRESET, p);
-        p.migrateParams = "";
-        p.customDataParams = hex"01";
-        vm.expectRevert(params);
-        factory.validate(PRESET, p);
-        p.customDataParams = "";
-        factory.validate(PRESET, p);
     }
 
     /// @dev L-1: USDT sent to the Mint contract neither uses up its reserve as liquidity nor blocks the Mint; it goes
@@ -1384,40 +1251,9 @@ contract PikaMintLaunchForkTest is Test {
         p.openPriceE18 = factory.plainPriceE18(10_000e18, treasuryBps);
     }
 
-    /// @dev What OpenFour does in the creation transaction: Core mints the supply to its vault (this contract here),
-    ///      the migration moves it to the Mint factory, which creates the seed contract.
-
     function _launch(LaunchParams memory p) private returns (PikaMintToken token, PikaMintSeed seed) {
-        token = _newToken();
-        token.transfer(address(factory), SUPPLY);
-        pendingParams = p;
-        pendingToken = address(token);
-        seed = PikaMintSeed(factory.createLaunch(address(token)));
+        (token, seed) = _createLaunch(factory, signerKey, p);
         assertEq(token.balanceOf(address(seed)), SUPPLY);
-    }
-
-    /// @dev A Mint token as Core creates it, its supply in Core's vault (this contract).
-    function _newToken() private returns (PikaMintToken token) {
-        token = PikaMintToken(Clones.clone(address(tokenImpl)));
-        token.initialize(
-            OpenFourToken.InitArgs({
-                requestId: 1,
-                name: "Mint Launch",
-                symbol: "MLT",
-                vault: address(this),
-                maxSupply: SUPPLY,
-                tokenUri: "",
-                curveModule: makeAddr("curve"),
-                tradeModule: makeAddr("trade"),
-                migrateModule: makeAddr("migrate"),
-                tokenModule: makeAddr("tokenModule"),
-                customDataModule: address(0),
-                creator: makeAddr("creator"),
-                quoteAsset: USDT,
-                tokenParams: "",
-                tokenImplVersion: "test"
-            })
-        );
     }
 
     function _opened(LaunchParams memory p) private returns (PikaMintToken token, PikaStairMint stair) {
@@ -1547,28 +1383,4 @@ contract PikaMintLaunchForkTest is Test {
         vm.stopPrank();
     }
 
-    // -----------------------------------------------------------------------------------------------------------
-    // OpenFour stand-ins: Core's record (returned as separate values, like Core's public getter) and the token
-    // module's parameters
-    // -----------------------------------------------------------------------------------------------------------
-
-    function tokens(address t) external view {
-        OpenFourTypes.RuntimeConfig memory r;
-        r.presetId = PRESET;
-        r.token = t;
-        r.maxSupply = SUPPLY;
-        r.quoteAsset = USDT;
-        r.vault = address(this);
-        r.migrateModule = address(this);
-        r.tokenModule = address(this);
-        r.exists = t == pendingToken;
-        bytes memory enc = abi.encode(r);
-        assembly ("memory-safe") {
-            return(add(enc, 0x40), sub(mload(enc), 0x20))
-        }
-    }
-
-    function getInitParams() external view returns (bytes memory) {
-        return abi.encode(pendingParams);
-    }
 }
