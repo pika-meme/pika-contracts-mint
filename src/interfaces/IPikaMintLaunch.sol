@@ -65,6 +65,17 @@ struct WarmupParams {
     uint16 maxWeightBps;
 }
 
+/// @notice 盈利税回收 (需求 3.11.4, V3.0.11 R4; docs/PIKA_PROFIT_TAX_DESIGN.md): an app of the plain Mint, exclusive with
+///         登阶门票. Sales on the launch's pair pay a tax on their profit into the launch's own reclaim pool
+///         (`PikaMintReclaim`), which takes tokens back at its USDT ÷ the circulating supply.
+struct FloorParams {
+    bool enabled;
+    /// @notice 盈利税率 (0%～95%).
+    uint16 profitTaxBps;
+    /// @notice 开盘注入 (0%～10% of what the seed raised), taken out of the treasury share at the opening.
+    uint16 injectBps;
+}
+
 /// @notice A Mint launch's parameters, fixed at creation.
 struct LaunchParams {
     /// @notice 发起人指定钱包: receives the treasury share's 80% in quote, at the opening and with every ticket.
@@ -95,4 +106,6 @@ struct LaunchParams {
     /// @notice 每地址基础认购上限: 10 USDT ～ target × 5% (the target's 1% before).
     uint128 capPerAddress;
     WarmupParams warmup;
+    /// @notice 盈利税回收; all zero without it.
+    FloorParams floor;
 }

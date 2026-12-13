@@ -9,6 +9,7 @@ import { PikaMintMarket } from "../src/PikaMintMarket.sol";
 import { PikaMintToken } from "../src/PikaMintToken.sol";
 import { PikaMintConfig } from "../src/PikaMintConfig.sol";
 import { PikaMintFactory } from "../src/PikaMintFactory.sol";
+import { PikaMintReclaim } from "../src/PikaMintReclaim.sol";
 import { PikaMintSeed } from "../src/PikaMintSeed.sol";
 import { PikaStairMint } from "../src/PikaStairMint.sol";
 import { PikaMintTaxSplitter } from "../src/PikaMintTaxSplitter.sol";
@@ -43,8 +44,7 @@ contract PikaMintCreationForkTest is MintCreate {
             USDT,
             address(new PikaMintSeed()),
             address(new PikaStairMint(market)),
-            address(new PikaMintTaxSplitter(market))
-        );
+            address(new PikaMintTaxSplitter(market)), address(new PikaMintReclaim(address(1))));
         market.bindFactory(address(factory));
     }
 
@@ -146,8 +146,7 @@ contract PikaMintCreationForkTest is MintCreate {
             USDT,
             factory.seedImplementation(),
             factory.stairImplementation(),
-            factory.splitterImplementation()
-        );
+            factory.splitterImplementation(), address(new PikaMintReclaim(address(1))));
         LaunchParams memory p = _params();
         bytes32 salt = _nextSalt();
         bytes memory sig = _signCreate(other, KEY, creator, salt, "Name", "SYM", p, block.timestamp);

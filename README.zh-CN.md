@@ -40,11 +40,17 @@
    - **限价单（`PikaMintOrderBook`）。** 买单托管 USDT，卖单只要授权；平台 keeper 按不差于限价（按均价）成交，下单人随时可以撤单。
    - **加池（`PikaMintLiquidity`）。** 在项目的交易对上加池、撤池不收卖出税和平台费，市场合约通过一次性绑定认得它。
 
+8. **盈利税回收（`PikaMintReclaim`）。** 项目可选的应用，和登阶门票互斥。定价和开池与普通铸造相同；创建时用 `FloorParams {enabled, profitTaxBps, injectBps}` 选定（盈利税率 0～95%，开盘注入为铸造资金的 0～10%、从国库份额划出，不能两个都是 0）。
+   - **成本账本。** 代币记着每个地址的累计 USDT 成本（`costOf`）：种子期按认购价，买入按付进交易对的 USDT（不超过这些代币按储备需要的数），转账按比例带走。撤池、分红和其他平台账户转出的代币成本为 0。
+   - **盈利税。** 在官方交易对卖出时，按（扣卖出税后的成交额 − 成本）× `profitTaxBps` 收，亏损不收。相当于税额的那部分代币在同一笔转账里换成 USDT，直接进项目的回收池。以其他方式进入交易对的代币（加池、误转）按卖出处理；这类项目不能经 `PikaMintLiquidity` 免税加池。
+   - **回收池。** 每个项目一个克隆，只存 USDT：没有 owner、不能提取、没有可改的设置。回收价 = 池里的 USDT ÷（总量 − `0xdead` − 回收池自己的代币）。USDT 只有两条路出去，都在回收池内部保证「付出的不超过回收价 × 销毁的数量」，所以回收价不会下降：`support()`（任何人可调，在交易对上低于回收价时买入并销毁；卖出会先触发它，它失败不影响卖出）和 `redeem()`（只有 `PikaMintRouter` 能调，它把一笔卖出分给交易对和回收池）。
+   - `PikaMintRouter.quoteSell(token, account, tokensIn)` 在卖出前给出完整明细。
+
 ## 角色和信任
 
 - **没有任何合约留有管理员动用户资金的入口。**
   - 种子期：退款和领取都不需要签名，也不需要 owner。
-  - 门票、税款分配、挂单合约：没有 owner。
+  - 门票、税款分配、挂单、回收池合约：没有 owner。
   - 市场合约：一次性绑定（加池合约、工厂）由部署钱包在部署时完成，不能重做。工厂没有 owner，代币实现由它的构造函数部署。
 - **`PikaMintConfig` 归平台金库 Safe**（2/3 多签，`0xcc9C0956fF06efE7CA9F6B44fF68B2161C0Aa877`）。它可以：
   - 设置签名人和平台收款地址；
@@ -77,7 +83,7 @@ forge build
 RPC_URL=<bsc mainnet rpc> forge test
 ```
 
-没有 `RPC_URL` 时分叉测试会跳过，`PIKA_FORK_BLOCK` 可以固定分叉块。一共 105 项，在打 tag 的提交上全部通过：
+没有 `RPC_URL` 时分叉测试会跳过，`PIKA_FORK_BLOCK` 可以固定分叉块。一共 131 项，在打 tag 的提交上全部通过：
 
 | 测试 | 覆盖 |
 | --- | --- |
@@ -87,11 +93,17 @@ RPC_URL=<bsc mainnet rpc> forge test
 | `PikaMintMarket.fork.t.sol` | 对着真实 PancakeSwap V2 的市场规则：买、卖、流动性、涨停、拒绝闪电兑换和其他交易场所、税和平台费。 |
 | `PikaMintWarmup.fork.t.sol` | 项目自己的目标和基础上限、预热期（整点开始、签名上限、同时一个、取消和冷却）、超募按权重成交（例子和合计的模糊测试）。 |
 | `PikaMintOrdersLiquidity.fork.t.sol` | 限价单（不差于限价成交、撤单、过期退款）和免税加池。 |
+| `PikaMintProfitTax.fork.t.sol` | 盈利税回收：参数范围、开盘注入、成本账本（超募、聚合器、销毁、分红、撤池、多付）、0% / 95% 税率、0 成本和亏损、加池按卖出收税、买回价不超过回收价、路由拆分和报价逐 wei 一致、只有路由能直接兑付、全部卖光，以及随机操作序列（回收价不降，成本总和不超过实付 USDT）。 |
 | `DeployPikaMintMainnet.fork.t.sol` | 主网部署脚本：部署前的拒绝、部署后的核对，再创建一个登阶门票和一个普通铸造，开池并交易。 |
 | `probe/V2Mechanics.fork.t.sol` | 市场合约依赖的 PancakeSwap V2 机制。 |
 
 ## 版本
 
+- **`v2.1.0`**（2026-12-13）：新应用「盈利税回收」：
+  - `LaunchParams` 末尾加 `FloorParams floor`（`abi.encode` 38 个字），`createLaunch` 和签名里的发行哈希跟着变。新增拒绝：和登阶门票同选、比例超范围、注入超过国库份额、两项都为 0。
+  - 新增 `PikaMintReclaim`、`libraries/PikaMintFloor.sol`。工厂构造函数的第七个地址是回收池实现，新增 `reclaimOf(token)`。
+  - `PikaMintToken`：`costOf`、`basisOf`。`PikaMintMarket`：`onFloorTransfer`、事件 `ProfitTaxed`。`PikaMintRouter`：`quoteSell`，`sell` 把一笔卖出分给交易对和回收池。`PikaMintOrderBook`：卖单的可成交数量算上盈利税，限价仍是扣完一切的到手价。`PikaMintLiquidity`：拒绝加池。
+  - 普通铸造和登阶门票的规则和代码路径不变。
 - **`v2.0.0`**（2026-12-12）：独立运行，不再依赖 OpenFour：
   - `PikaMintFactory.createLaunch(name, symbol, params, salt, deadline, signature)` 取代经 OpenFour Core 的创建、组合校验器、迁移模块和技术性首购。`LaunchCreated` 带 `creator`、`name`、`symbol`；新增 `predictToken(salt)`；去掉 `coreRecord`、`validate`、`bindTokenImplementation`、`isLaunchToken`、`CreationDust`。构造函数改成六个地址，并自己部署代币实现。
   - `PikaMintToken` 不再继承 `OpenFourToken`：普通 ERC20，转账规则、分红簿和按需铸币额度不变，由工厂初始化一次。

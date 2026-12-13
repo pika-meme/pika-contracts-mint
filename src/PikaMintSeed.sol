@@ -14,6 +14,7 @@ import { PikaMintArgs as Args } from "./libraries/PikaMintArgs.sol";
 interface IMintFactoryForSeed {
     function openMarket(address token) external returns (address pair, address stair);
     function noteCancelled(address token) external;
+    function reclaimOf(address token) external view returns (address);
     function config() external view returns (IMintConfigForSeed);
     function market() external view returns (IMintMarketForSeed);
 }
@@ -170,6 +171,8 @@ contract PikaMintSeed is EIP712, ReentrancyGuardTransient {
     ///         oversubscribed contribution).
     event Settled(address indexed account, address indexed to, uint256 amount, bool refund);
     event PushSkipped(address indexed account);
+    /// @notice 盈利税回收 开盘注入: `amount` of the treasury share went to the launch's reclaim pool.
+    event ReclaimInjected(address indexed reclaim, uint256 amount);
 
     constructor() EIP712("PikaMintSeed", "1") {
         self = address(this);
@@ -425,7 +428,7 @@ contract PikaMintSeed is EIP712, ReentrancyGuardTransient {
         uint256 treasury = spend * Args.param(Args.P_TREASURY_BPS, 2) / BPS;
         tokensReserved = f * 1e18 / _openPrice();
         (uint256 poolTokens, uint256 id) = _openPool(spend - treasury);
-        _payTreasury(treasury, total - spend);
+        _payTreasury(treasury - _inject(spend), total - spend);
         _handOnReserve(f, total);
         emit Opened(total, spend - treasury, poolTokens, tokensReserved, id);
     }
@@ -448,6 +451,16 @@ contract PikaMintSeed is EIP712, ReentrancyGuardTransient {
         openingLiquidity = liquidity;
         f.market().open(token_);
         if (stair_ != address(0)) IStairForSeed(stair_).noteOpening(liquidity);
+    }
+
+    /// @dev 盈利税回收 开盘注入 (需求 3.11.4): its share of what was raised, out of the treasury share (the factory checked it
+    ///      is no more), to the launch's reclaim pool; the rest of the treasury share is split as ever.
+    function _inject(uint256 spend) private returns (uint256 amount) {
+        amount = spend * Args.param(Args.P_INJECT_BPS, 2) / BPS;
+        if (amount == 0) return 0;
+        address reclaim = IMintFactoryForSeed(factory()).reclaimOf(token());
+        IERC20(quote()).safeTransfer(reclaim, amount);
+        emit ReclaimInjected(reclaim, amount);
     }
 
     /// @dev Treasury share: 20% to the platform, the rest (and the pool's rounding dust) to the launch's wallet. The

@@ -33,6 +33,8 @@ contract PikaMintLiquidity is ReentrancyGuardTransient {
 
     error Expired();
     error NotOpen();
+    /// @notice 盈利税回收: an untaxed add would take the pair's quote out past the profit tax (需求 3.11.4 第五节).
+    error Unavailable();
     error InvalidAmount();
     error InvalidRecipient();
     error Slippage();
@@ -79,6 +81,7 @@ contract PikaMintLiquidity is ReentrancyGuardTransient {
         uint256 deadline
     ) external nonReentrant returns (uint256 tokenAmount, uint256 quoteAmount, uint256 lp) {
         if (block.timestamp > deadline) revert Expired();
+        if (market.poolConfig(token).reclaim != address(0)) revert Unavailable();
         (IMintV2LpPair pair,, address quote) = _pool(token);
         if (recipient == address(0) || recipient == address(this) || recipient == address(pair)) {
             revert InvalidRecipient();

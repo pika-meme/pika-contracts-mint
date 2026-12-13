@@ -6,14 +6,15 @@ import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { SafeERC20 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import { ReentrancyGuardTransient } from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 import { PikaMintMarket } from "./PikaMintMarket.sol";
+import { PikaMintToken } from "./PikaMintToken.sol";
 import { PikaMintV2, IMintV2Pair } from "./libraries/PikaMintV2.sol";
 
 /// @notice Limit orders for Mint launches (ui-design V3.0.10 R28-19「限价」; docs/PIKA_MINT_LIMIT_LIQUIDITY.md),
 ///         shared by every launch of one Mint market. A launch's only pool is a PancakeSwap V2 pair, which cannot
 ///         hold a range order (需求「池子里不能挂区间单」): the order waits here and fills on the pair once its
 ///         price allows it, by anyone's `fill` (the platform's keeper in practice).
-/// @dev The limit is what the owner gets, net of everything: the launch's trade tax, the platform's 0.3% fee and
-///      the pair's 0.25%. A buy at `priceE18` receives at least `spent × 1e18 ÷ priceE18` tokens; a sell receives at
+/// @dev The limit is what the owner gets, net of everything: the launch's trade tax, the platform's 0.3% fee, the
+///      pair's 0.25% and, for a 盈利税回收 launch, the tax on the sale's profit over what the owner's tokens cost. A buy at `priceE18` receives at least `spent × 1e18 ÷ priceE18` tokens; a sell receives at
 ///      least `tokens × priceE18 ÷ 1e18` quote. `fill` works out the largest part of the order the pair takes at
 ///      that price or better (and, for a buy, below the day's 涨停) and checks the result, so no filler can fill an
 ///      order worse than its limit, only partly or not at all.
@@ -35,6 +36,8 @@ contract PikaMintOrderBook is ReentrancyGuardTransient {
     uint256 public constant MAX_DURATION = 365 days;
     /// @dev Fills are sized 0.01% short of the exact limit, for the integer rounding of the tax and the pair.
     uint256 private constant SHAVE_BPS = 1;
+    /// @dev A sale with a profit tax reaches the pair in two swaps, which together fetch a little less than one.
+    uint256 private constant PROFIT_SHAVE_BPS = 50;
     uint256 private constant BPS = 10_000;
 
     PikaMintMarket public immutable market;
@@ -174,8 +177,8 @@ contract PikaMintOrderBook is ReentrancyGuardTransient {
         (uint256 t, uint256 q) = PikaMintV2.reserves(IMintV2Pair(p), tokenIs0);
         PikaMintMarket.PoolConfig memory c = market.poolConfig(o.token);
         uint256 rate = uint256(o.sell ? c.sellTaxBps : c.buyTaxBps) + market.PLATFORM_FEE_BPS();
-        amount = o.sell ? _sellCap(t, q, rate, o.priceE18) : _buyCap(t, q, rate, o.priceE18);
-        amount = amount * (BPS - SHAVE_BPS) / BPS;
+        amount = o.sell ? _sellCap(t, q, rate, _beforeProfitTax(o, c)) : _buyCap(t, q, rate, o.priceE18);
+        amount = amount * (BPS - (o.sell && c.profitTaxBps != 0 ? PROFIT_SHAVE_BPS : SHAVE_BPS)) / BPS;
         if (amount > o.remaining) amount = o.remaining;
         if (o.sell) {
             amount = Math.min(amount, IERC20(o.token).balanceOf(o.owner));
@@ -183,6 +186,28 @@ contract PikaMintOrderBook is ReentrancyGuardTransient {
         } else {
             amount = Math.min(amount, market.quoteToLimit(o.token));
         }
+    }
+
+    /// @dev The price a sell order must fetch before the tax on its profit so that its limit is left after it. With
+    ///      g the sale's average price net of the levy and the pair's fee, c its tokens' average cost and r the tax
+    ///      rate, the tax is r·(g' − c), where g' — the price the profit is measured on, without the platform's and
+    ///      the pair's fees — is at most g × m, m = (1 − sell tax) ÷ ((1 − sell tax − fee) × 0.9975); so the owner
+    ///      gets at least g·(1 − r·m) + r·c, which is the limit at g = (limit − r·c) ÷ (1 − r·m).
+    function _beforeProfitTax(Order storage o, PikaMintMarket.PoolConfig memory c) private view returns (uint256) {
+        uint256 r = c.profitTaxBps;
+        if (r == 0) return o.priceE18;
+        uint256 balance = IERC20(o.token).balanceOf(o.owner);
+        if (balance == 0) return o.priceE18;
+        uint256 kept = r * Math.mulDiv(PikaMintToken(o.token).costOf(o.owner), 1e18, balance);
+        uint256 limit = o.priceE18 * BPS;
+        if (kept >= limit) return o.priceE18;
+        uint256 net = BPS - c.sellTaxBps;
+        uint256 f = PikaMintV2.FEE_BASE - PikaMintV2.FEE;
+        // r·m in 1e18.
+        uint256 rm = Math.mulDiv(
+            r * 1e18, net * PikaMintV2.FEE_BASE, BPS * (net - market.PLATFORM_FEE_BPS()) * f, Math.Rounding.Ceil
+        );
+        return Math.max(o.priceE18, Math.mulDiv(limit - kept, 1e18, (1e18 - rm) * BPS, Math.Rounding.Ceil));
     }
 
     /// @dev The most quote y a buy may spend so that the tokens received after the levy, (1 − r)·out(y), are at

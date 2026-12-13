@@ -7,6 +7,7 @@ import { IERC20Metadata } from "@openzeppelin/contracts/token/ERC20/extensions/I
 import { PikaMintMarket } from "../src/PikaMintMarket.sol";
 import { PikaMintConfig, Bounds } from "../src/PikaMintConfig.sol";
 import { PikaMintFactory } from "../src/PikaMintFactory.sol";
+import { PikaMintReclaim } from "../src/PikaMintReclaim.sol";
 import { PikaMintSeed } from "../src/PikaMintSeed.sol";
 import { PikaStairMint } from "../src/PikaStairMint.sol";
 import { PikaMintTaxSplitter } from "../src/PikaMintTaxSplitter.sol";
@@ -92,6 +93,7 @@ contract DeployPikaMintMainnet is Script {
         address seedImpl;
         address stairImpl;
         address splitterImpl;
+        address reclaimImpl;
         address tokenImpl;
         uint256 startBlock;
     }
@@ -124,11 +126,13 @@ contract DeployPikaMintMainnet is Script {
         d.seedImpl = address(new PikaMintSeed());
         d.stairImpl = address(new PikaStairMint(d.market));
         d.splitterImpl = address(new PikaMintTaxSplitter(d.market));
+        // The reclaim pools (盈利税回收) pay out to this router's sales only.
+        d.router = new PikaMintRouter(d.market);
+        d.reclaimImpl = address(new PikaMintReclaim(address(d.router)));
         d.factory = new PikaMintFactory(
-            d.market, d.config, USDT, d.seedImpl, d.stairImpl, d.splitterImpl
+            d.market, d.config, USDT, d.seedImpl, d.stairImpl, d.splitterImpl, d.reclaimImpl
         );
         d.market.bindFactory(address(d.factory));
-        d.router = new PikaMintRouter(d.market);
         d.orderBook = new PikaMintOrderBook(d.market);
         d.tokenImpl = d.factory.tokenImplementation();
         vm.stopBroadcast();
@@ -195,9 +199,10 @@ contract DeployPikaMintMainnet is Script {
         require(f.market() == m && f.config() == c && f.quote() == USDT, "factory");
         require(
             f.seedImplementation() == d.seedImpl && f.stairImplementation() == d.stairImpl
-                && f.splitterImplementation() == d.splitterImpl,
+                && f.splitterImplementation() == d.splitterImpl && f.reclaimImplementation() == d.reclaimImpl,
             "factory implementations"
         );
+        require(PikaMintReclaim(d.reclaimImpl).router() == address(d.router), "reclaim pool");
         require(
             PikaMintToken(d.tokenImpl).mintMarket() == address(m) && PikaMintToken(d.tokenImpl).mintFactory() == address(f),
             "token implementation"
@@ -224,6 +229,7 @@ contract DeployPikaMintMainnet is Script {
         console2.log("Seed implementation", d.seedImpl);
         console2.log("Stair implementation", d.stairImpl);
         console2.log("Splitter implementation", d.splitterImpl);
+        console2.log("Reclaim implementation", d.reclaimImpl);
         console2.log("Token implementation", d.tokenImpl);
     }
 
@@ -246,6 +252,7 @@ contract DeployPikaMintMainnet is Script {
         vm.serializeAddress(k, "seedImplementation", d.seedImpl);
         vm.serializeAddress(k, "stairImplementation", d.stairImpl);
         vm.serializeAddress(k, "splitterImplementation", d.splitterImpl);
+        vm.serializeAddress(k, "reclaimImplementation", d.reclaimImpl);
         string memory out = vm.serializeAddress(k, "tokenImplementation", d.tokenImpl);
         vm.writeJson(out, OUT);
     }

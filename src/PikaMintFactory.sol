@@ -13,6 +13,7 @@ import { PikaMintToken } from "./PikaMintToken.sol";
 import { PikaMintSeed } from "./PikaMintSeed.sol";
 import { PikaStairMint } from "./PikaStairMint.sol";
 import { PikaMintTaxSplitter } from "./PikaMintTaxSplitter.sol";
+import { PikaMintReclaim } from "./PikaMintReclaim.sol";
 import { LaunchParams, StairParams, TaxSplit, WarmupParams } from "./interfaces/IPikaMintLaunch.sol";
 
 /// @notice The hub of the Mint mode (design §3, §17): creates each launch in one transaction — the token (a clone of
@@ -54,6 +55,10 @@ contract PikaMintFactory is EIP712 {
     /// @notice 分红最低持仓 at most 10% of the supply, in whole tokens (Pika's dividend app rule).
     uint256 public constant MAX_MIN_HOLDING_TOKENS = 100_000_000;
 
+    /// @notice 盈利税回收 (需求 3.11.4 第六节): 盈利税率 at most 95%, 开盘注入 at most 10% of what the seed raised.
+    uint16 public constant MAX_PROFIT_TAX_BPS = 9500;
+    uint16 public constant MAX_INJECT_BPS = 1000;
+
     PikaMintMarket public immutable market;
     PikaMintConfig public immutable config;
     /// @notice The only quote asset (USDT, decision D10).
@@ -64,10 +69,13 @@ contract PikaMintFactory is EIP712 {
     address public immutable seedImplementation;
     address public immutable stairImplementation;
     address public immutable splitterImplementation;
+    address public immutable reclaimImplementation;
 
     mapping(address token => address) public seedOf;
     mapping(address token => address) public stairOf;
     mapping(address token => address) public splitterOf;
+    /// @notice A 盈利税回收 launch's reclaim pool, from its opening.
+    mapping(address token => address) public reclaimOf;
     /// @notice A creator's warm-up in progress ends (its seed starts) then: until then it may not create another
     ///         launch with a warm-up (需求 3.14 第七节: 同一钱包同时最多 1 个预热中项目). Cleared by a cancel.
     mapping(address creator => uint64) public warmingUntil;
@@ -90,6 +98,7 @@ contract PikaMintFactory is EIP712 {
         uint64 seedStart,
         uint64 deadline
     );
+    event ReclaimCreated(address indexed token, address indexed reclaim, uint16 profitTaxBps, uint16 injectBps);
     event WarmupCancelled(address indexed token, address indexed creator, uint64 blockedUntil);
     event MarketOpened(
         address indexed token, address indexed seed, address indexed stair, address splitter, address pair, uint64 guardUntil
@@ -101,7 +110,8 @@ contract PikaMintFactory is EIP712 {
         address quote_,
         address seedImplementation_,
         address stairImplementation_,
-        address splitterImplementation_
+        address splitterImplementation_,
+        address reclaimImplementation_
     ) EIP712("PikaMintFactory", "1") {
         market = market_;
         config = config_;
@@ -109,6 +119,7 @@ contract PikaMintFactory is EIP712 {
         seedImplementation = seedImplementation_;
         stairImplementation = stairImplementation_;
         splitterImplementation = splitterImplementation_;
+        reclaimImplementation = reclaimImplementation_;
         tokenImplementation = address(new PikaMintToken(address(market_), address(this)));
     }
 
@@ -212,11 +223,43 @@ contract PikaMintFactory is EIP712 {
             );
             stairOf[token] = stair;
         }
-        address splitter = Clones.cloneWithImmutableArgs(
-            splitterImplementation, PikaMintArgs.encode(address(this), token, quote, p, abi.encodePacked(pair_))
-        );
+        (address splitter, address reclaim) = _accounts(token, pair_, p);
+        pair = _register(token, stair, splitter, reclaim, guardUntil, p);
+        if (pair != pair_) revert InvalidLaunch("pair");
+        PikaMintTaxSplitter(splitter).initialize();
+        if (p.stair) PikaStairMint(stair).initialize();
+        // The splitter keeps the dividend book only when there is a dividend to share.
+        bool dividends = p.taxSplit.dividendBps != 0 && (p.buyTaxBps != 0 || p.sellTaxBps != 0);
+        PikaMintToken(token).openMarket(msg.sender, stair, splitter, pair, guardUntil, dividends ? splitter : address(0));
+        // A plain Mint's price: at most 0.002 USDT, far below 2^96.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        if (reclaim != address(0)) PikaMintToken(token).enableProfitTax(reclaim, uint96(p.openPriceE18));
+        emit MarketOpened(token, msg.sender, stair, splitter, pair, guardUntil);
+    }
+
+    /// @dev The launch's tax splitter and, with 盈利税回收, its reclaim pool.
+    function _accounts(address token, address pair, LaunchParams memory p)
+        private
+        returns (address splitter, address reclaim)
+    {
+        bytes memory args = PikaMintArgs.encode(address(this), token, quote, p, abi.encodePacked(pair));
+        splitter = Clones.cloneWithImmutableArgs(splitterImplementation, args);
         splitterOf[token] = splitter;
-        pair = market.registerPool(
+        if (!p.floor.enabled) return (splitter, address(0));
+        reclaim = Clones.cloneWithImmutableArgs(reclaimImplementation, args);
+        reclaimOf[token] = reclaim;
+        emit ReclaimCreated(token, reclaim, p.floor.profitTaxBps, p.floor.injectBps);
+    }
+
+    function _register(
+        address token,
+        address stair,
+        address splitter,
+        address reclaim,
+        uint64 guardUntil,
+        LaunchParams memory p
+    ) private returns (address) {
+        return market.registerPool(
             token,
             PikaMintMarket.PoolConfig({
                 quote: quote,
@@ -226,16 +269,11 @@ contract PikaMintFactory is EIP712 {
                 buyTaxBps: p.buyTaxBps,
                 sellTaxBps: p.sellTaxBps,
                 limitUpBps: p.stair ? p.stairParams.limitUpBps : 0,
-                guardUntil: guardUntil
+                guardUntil: guardUntil,
+                reclaim: reclaim,
+                profitTaxBps: p.floor.profitTaxBps
             })
         );
-        if (pair != pair_) revert InvalidLaunch("pair");
-        PikaMintTaxSplitter(splitter).initialize();
-        if (p.stair) PikaStairMint(stair).initialize();
-        // The splitter keeps the dividend book only when there is a dividend to share.
-        bool dividends = p.taxSplit.dividendBps != 0 && (p.buyTaxBps != 0 || p.sellTaxBps != 0);
-        PikaMintToken(token).openMarket(msg.sender, stair, splitter, pair, guardUntil, dividends ? splitter : address(0));
-        emit MarketOpened(token, msg.sender, stair, splitter, pair, guardUntil);
     }
 
     // ---------------------------------------------------------------------------------------------------------
@@ -284,6 +322,15 @@ contract PikaMintFactory is EIP712 {
             revert InvalidLaunch("tax split");
         }
         if (t.minHoldingTokens > MAX_MIN_HOLDING_TOKENS) revert InvalidLaunch("min holding");
+        if (p.floor.enabled) {
+            // An app of the plain Mint: one app per launch. With neither a tax nor an injection it would do nothing.
+            if (
+                p.stair || p.floor.profitTaxBps > MAX_PROFIT_TAX_BPS || p.floor.injectBps > MAX_INJECT_BPS
+                    || p.floor.injectBps > p.treasuryBps || (p.floor.profitTaxBps == 0 && p.floor.injectBps == 0)
+            ) revert InvalidLaunch("floor");
+        } else if (p.floor.profitTaxBps != 0 || p.floor.injectBps != 0) {
+            revert InvalidLaunch("floor");
+        }
         if (!p.stair) return;
         StairParams memory s = p.stairParams;
         // 基础票量 and 每轮张数 scale with target ÷ 10,000 (需求 3.14 第一节); the lower end of the round size never

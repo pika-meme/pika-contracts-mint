@@ -3,7 +3,9 @@ pragma solidity 0.8.26;
 
 import { ECDSA } from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import { ERC20 } from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
-import { IPikaMintMarket, IPikaMintHolderBook } from "./interfaces/IPikaMint.sol";
+import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
+import { IPikaMintMarket, IPikaMintHolderBook, IPikaMintReclaim, FloorMove } from "./interfaces/IPikaMint.sol";
+import { IMintV2Pair } from "./libraries/PikaMintV2.sol";
 
 /// @notice Pika Mint token (docs/PIKA_MINT_DESIGN.md §8, §16, §17): an EIP-1167 clone of this implementation that the
 ///         Mint factory deploys itself (CREATE2, at an address ending in 6666 that the server searched beforehand),
@@ -36,6 +38,13 @@ import { IPikaMintMarket, IPikaMintHolderBook } from "./interfaces/IPikaMint.sol
 ///      ledger vault that holds every pool's tokens itself (Balancer-style vaults, BentoBox). The list covers the
 ///      pool designs live on BNB Chain (audit 2026-11-29); a contract that answers none of these (a wrapper, a
 ///      hand-written pool) is not recognised, and cannot be. The launch's own accounts are never probed.
+///
+///      盈利税回收 (需求 3.11.4; docs/PIKA_PROFIT_TAX_DESIGN.md), only for a launch created with it: the token keeps what
+///      each account's balance cost in quote (`costOf`). Cost comes from quote really paid — the seed phase's fills,
+///      buys on the pair — and moves with transfers in proportion; tokens from a liquidity removal, a dividend or
+///      any other of the launch's own accounts cost nothing. On a sale on the pair the Mint market says what part of
+///      the tokens is the profit tax; the token swaps that part on the pair first, in the same transfer, for quote
+///      to the launch's reclaim pool. Before a sale it lets that pool buy what is offered below its price.
 ///
 ///      Every balance change is reported to the launch's dividend book once the market opened (same contract as
 ///      Pika's `IPikaHolderBook`). There is no owner and no path that moves anyone's tokens.
@@ -79,7 +88,14 @@ contract PikaMintToken is ERC20 {
     uint64 public guardUntil;
     /// @notice Whether the seed phase ended with an opening.
     bool public opened;
+    /// @notice Whether the launch uses 盈利税回收 (from the opening).
+    bool public profitTaxed;
     address public holderBook;
+    /// @notice 盈利税回收: the launch's reclaim pool, and what a seed contributor paid per whole token × 1e18.
+    address public reclaim;
+    uint96 private _seedPriceE18;
+    /// @dev 盈利税回收: what each outside account's whole balance cost, in quote.
+    mapping(address account => uint256) private _cost;
     /// @dev The launch's own accounts that are not fixed in code: its seed contract, Mint contract and tax splitter.
     mapping(address account => bool) private own;
     bytes32 private _nameHash;
@@ -95,6 +111,8 @@ contract PikaMintToken is ERC20 {
     error InvalidSignature();
     error AboveMintable();
 
+    /// @notice The launch uses 盈利税回收 with this reclaim pool.
+    event ProfitTaxEnabled(address indexed reclaim, uint256 seedPriceE18);
     event MarketOpened(
         address indexed seed, address indexed stair, address indexed taxSink, address pair, uint64 guardUntil, address book
     );
@@ -156,6 +174,18 @@ contract PikaMintToken is ERC20 {
         emit MarketOpened(seed_, stair_, taxSink_, pair_, guardUntil_, book);
     }
 
+    /// @notice 盈利税回收: the factory names the launch's reclaim pool, once, in the opening transaction, before anything
+    ///         leaves the seed contract. `seedPriceE18`: the open price its contributors paid.
+    function enableProfitTax(address reclaim_, uint96 seedPriceE18) external {
+        if (msg.sender != mintFactory || !opened || profitTaxed || stair != address(0)) revert Unauthorized();
+        if (reclaim_ == address(0) || seedPriceE18 == 0) revert InvalidConfiguration();
+        profitTaxed = true;
+        reclaim = reclaim_;
+        _seedPriceE18 = seedPriceE18;
+        own[reclaim_] = true;
+        emit ProfitTaxEnabled(reclaim_, seedPriceE18);
+    }
+
     // ---------------------------------------------------------------------------------------------------------
     // Supply
     // ---------------------------------------------------------------------------------------------------------
@@ -204,6 +234,7 @@ contract PikaMintToken is ERC20 {
     ///      less the charge (so sales go through routers' fee-on-transfer functions). Mints and burns are no trades.
     function _update(address from, address to, uint256 amount) internal override {
         address p = pair;
+        if (profitTaxed) return _profitTaxedUpdate(from, to, amount, p);
         if (p != address(0) && (from == p || to == p) && from != address(0) && to != address(0)) {
             (uint256 tax, uint256 fee) = IPikaMintMarket(mintMarket).onPairTransfer(from, to, amount);
             uint256 levy = tax + fee;
@@ -213,6 +244,69 @@ contract PikaMintToken is ERC20 {
             }
         }
         _move(from, to, amount);
+    }
+
+    /// @dev `_update` for a 盈利税回收 launch: its pair and its reclaim pool are both put to the Mint market; a sale's
+    ///      profit tax is swapped on the pair before the rest of the tokens go there, so the seller's own swap, which
+    ///      routers size from the pair's balance and reserves, follows it.
+    function _profitTaxedUpdate(address from, address to, uint256 amount, address p) private {
+        address pool = reclaim;
+        bool outside = from != address(0) && to != address(0);
+        if (!outside || (from != p && to != p && (to != pool || from == pool))) {
+            _carry(from, to, amount, 0);
+            return _move(from, to, amount);
+        }
+        // 并轨承接: what is offered below the pool's price is bought before this sale. A purchase that cannot happen
+        // now (the pair mid-swap) must not stop the sale.
+        if (to == p && !_isOwn(from)) {
+            try IPikaMintReclaim(pool).support() { } catch { }
+        }
+        FloorMove memory m =
+            IPikaMintMarket(mintMarket).onFloorTransfer(from, to, amount, from == p ? 0 : basisOf(from, amount));
+        _carry(from, to, amount, m.paid);
+        uint256 levy = m.tax + m.fee;
+        if (levy != 0) {
+            _move(from, taxSink, levy);
+            amount -= levy;
+        }
+        if (m.skim != 0) {
+            _move(from, p, m.skim);
+            amount -= m.skim;
+            (uint256 out0, uint256 out1) =
+                IMintV2Pair(p).token0() == address(this) ? (uint256(0), m.skimQuote) : (m.skimQuote, uint256(0));
+            IMintV2Pair(p).swap(out0, out1, pool, "");
+        }
+        _move(from, to, amount);
+    }
+
+    /// @notice 盈利税回收: what `account`'s whole balance cost, in quote. Zero for the launch's own accounts.
+    function costOf(address account) external view returns (uint256) {
+        return _cost[account];
+    }
+
+    /// @notice 盈利税回收: what `amount` of `account`'s tokens cost: its cost in proportion; for the seed contract, which
+    ///         holds its contributors' tokens, what they paid for them.
+    function basisOf(address account, uint256 amount) public view returns (uint256) {
+        if (account == seed) return Math.mulDiv(amount, _seedPriceE18, 1e18);
+        uint256 balance = balanceOf(account);
+        if (amount >= balance) return _cost[account];
+        return Math.mulDiv(_cost[account], amount, balance);
+    }
+
+    /// @dev Moves the cost of `amount` tokens with them, before they move: out of `from` in proportion; into `to`
+    ///      the same, or what it paid for a buy on the pair (`paid`). The launch's own accounts keep none, and give
+    ///      none but the seed contract. (A buyer's tokens arrive less the levy, at the whole of what it paid.)
+    function _carry(address from, address to, uint256 amount, uint256 paid) private {
+        uint256 moved;
+        if (from == pair) {
+            moved = paid;
+        } else if (from == seed) {
+            moved = basisOf(from, amount);
+        } else if (!_isOwn(from)) {
+            moved = basisOf(from, amount);
+            if (moved != 0) _cost[from] -= moved;
+        }
+        if (moved != 0 && !_isOwn(to)) _cost[to] += moved;
     }
 
     /// @dev One movement of tokens: the venue guard, the balances, the dividend book.

@@ -76,11 +76,28 @@ trades on its own PancakeSwap V2 pair against USDT, under the Mint market's rule
    - **Liquidity (`PikaMintLiquidity`).** Adds and removes liquidity on a launch's pair without the sale charge; the
      market recognises it through a one-time bind.
 
+8. **盈利税回收 (profit tax reclaim, `PikaMintReclaim`).** An optional app of a launch, exclusive with 登阶门票. Priced and
+   opened as a plain Mint; chosen at creation with `FloorParams {enabled, profitTaxBps, injectBps}` (0–95% and 0–10% of
+   the raise out of the treasury share, not both zero).
+   - **Cost ledger.** The token keeps every account's total USDT cost (`costOf`): the seed price, what a buy paid into
+     the pair (at most what its tokens need by the reserves), moved pro rata by transfers. Tokens from liquidity
+     removals, dividends and other platform accounts cost 0.
+   - **Profit tax.** A sale on the official pair pays `profitTaxBps` of (proceeds after the sell tax − cost), none on a
+     loss. The part of the tokens that covers it is swapped in the same transfer and its USDT goes straight to the
+     launch's reclaim pool. Tokens entering the pair any other way (adding liquidity, mistaken transfers) count as a
+     sale; untaxed liquidity through `PikaMintLiquidity` is refused for these launches.
+   - **Reclaim pool.** One clone per launch, holding USDT only: no owner, no withdrawal, no setting. Reclaim price =
+     its USDT ÷ (total supply − `0xdead` − its own tokens). USDT leaves in two ways, and both check inside the pool
+     that it pays at most the reclaim price for every token burned, so the price never falls: `support()` (anyone;
+     buys on the pair below the reclaim price and burns; a sale triggers it first, and its failure never blocks the
+     sale) and `redeem()` (only `PikaMintRouter`, which splits one sale between the pair and the pool).
+   - `PikaMintRouter.quoteSell(token, account, tokensIn)` gives a sale's full breakdown ahead of it.
+
 ## Roles and trust
 
 - **No contract has an admin path to user funds.**
   - Seed sale: refunds and claims never need a signature or an owner.
-  - Mint, splitter and order book: no owner.
+  - Mint, splitter, order book and reclaim pool: no owner.
   - Market: its one-time binds (liquidity contract, factory) are made by the deployer in the deployment run and cannot
     be repeated. The factory has no owner, and the token implementation is deployed by its constructor.
 - **`PikaMintConfig` is owned by the platform treasury Safe** (2-of-3, `0xcc9C0956fF06efE7CA9F6B44fF68B2161C0Aa877`).
@@ -120,7 +137,7 @@ forge build
 RPC_URL=<bsc mainnet rpc> forge test
 ```
 
-Without `RPC_URL` the fork tests are skipped. `PIKA_FORK_BLOCK` pins the fork block. 105 tests, all passing at the
+Without `RPC_URL` the fork tests are skipped. `PIKA_FORK_BLOCK` pins the fork block. 131 tests, all passing at the
 tagged commit:
 
 | Test | What it covers |
@@ -131,11 +148,21 @@ tagged commit:
 | `PikaMintMarket.fork.t.sol` | Market rules against the real PancakeSwap V2: buys, sales, liquidity, price limit, refused flash swaps and foreign venues, tax and fee. |
 | `PikaMintWarmup.fork.t.sol` | The launch's target and base cap, the warm-up (start on the hour, signed cap, one at a time, cancel and cooldown) and the weighted oversubscribed fill (examples and a fuzz test of its sum). |
 | `PikaMintOrdersLiquidity.fork.t.sol` | Limit orders (fill at or better than the limit, cancel, expiry refunds) and untaxed liquidity. |
+| `PikaMintProfitTax.fork.t.sol` | 盈利税回收: parameter ranges, the opening injection, the cost ledger (oversubscription, aggregators, burns, dividends, removals, overpaying), the tax at 0% / 95% / cost 0 / a loss, liquidity taxed as a sale, buybacks never above the reclaim price, the router's split against its quote to the wei, direct redemptions from the router only, everyone selling out, and fuzzed operation sequences (the reclaim price never falls; the costs never exceed the USDT paid). |
 | `DeployPikaMintMainnet.fork.t.sol` | The mainnet deployment script: pre-flight refusals, deployment checks, then a 登阶门票 and a plain Mint created, opened and traded. |
 | `probe/V2Mechanics.fork.t.sol` | PancakeSwap V2 mechanics the market relies on. |
 
 ## Versions
 
+- **`v2.1.0`** (2026-12-13), the app 盈利税回收 (profit tax reclaim):
+  - `LaunchParams` gains `FloorParams floor` at the end (`abi.encode` is 38 words), so `createLaunch` and the signed
+    launch hash change. New refusals: with 登阶门票, rates out of range, an injection above the treasury share, both zero.
+  - New: `PikaMintReclaim`, `libraries/PikaMintFloor.sol`. The factory takes the reclaim implementation as its seventh
+    constructor address and has `reclaimOf(token)`.
+  - `PikaMintToken`: `costOf`, `basisOf`. `PikaMintMarket`: `onFloorTransfer`, event `ProfitTaxed`. `PikaMintRouter`:
+    `quoteSell`, and `sell` splits a sale between the pair and the reclaim pool. `PikaMintOrderBook`: a sell order's
+    fillable amount counts the profit tax, so a limit stays net of everything. `PikaMintLiquidity`: refuses adds.
+  - Plain Mints and 登阶门票 launches keep their rules and code paths.
 - **`v2.0.0`** (2026-12-12), standalone, no OpenFour:
   - `PikaMintFactory.createLaunch(name, symbol, params, salt, deadline, signature)` replaces the creation through
     OpenFour Core, its preset validator, the migrate module and the technical first buy. `LaunchCreated` carries

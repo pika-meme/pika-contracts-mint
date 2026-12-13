@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.26;
 
-import { LaunchParams, TaxSplit, StairParams, WarmupParams } from "../interfaces/IPikaMintLaunch.sol";
+import { LaunchParams, TaxSplit, StairParams, WarmupParams, FloorParams } from "../interfaces/IPikaMintLaunch.sol";
 
 /// @notice The fixed settings of a Mint launch's seed, ticket Mint and tax splitter clones, kept in the clone's code
 ///         instead of its storage (OpenZeppelin `Clones.cloneWithImmutableArgs`: the arguments follow the 45-byte
@@ -20,7 +20,7 @@ library PikaMintArgs {
     uint256 internal constant TOKEN = 20;
     uint256 internal constant QUOTE = 40;
     uint256 internal constant PARAMS = 60;
-    uint256 internal constant PARAMS_LENGTH = 203;
+    uint256 internal constant PARAMS_LENGTH = 208;
     /// @dev Where each contract's own arguments start.
     uint256 internal constant TAIL = PARAMS + PARAMS_LENGTH;
 
@@ -39,27 +39,46 @@ library PikaMintArgs {
     uint256 internal constant P_SEED_TARGET = 137;
     uint256 internal constant P_CAP_PER_ADDRESS = 153;
     uint256 internal constant P_WARMUP = 169;
+    uint256 internal constant P_FLOOR = 203;
+    uint256 internal constant P_PROFIT_TAX_BPS = 204;
+    uint256 internal constant P_INJECT_BPS = 206;
     // Offsets in the packed warm-up (34 bytes).
     uint256 internal constant W_DAYS = 0;
     uint256 internal constant W_BONUS_CAP_X = 29;
     uint256 internal constant W_MAX_WEIGHT_BPS = 32;
 
-    /// @notice The launch's parameters packed in field order, every field at its own width (203 bytes).
+    /// @notice The launch's parameters packed in field order, every field at its own width (208 bytes).
     function pack(LaunchParams memory p) internal pure returns (bytes memory) {
+        return bytes.concat(_packLaunch(p), _packStair(p.stairParams, p.oversubscribe), _packSeed(p));
+    }
+
+    // In parts: one function would run out of stack.
+    function _packLaunch(LaunchParams memory p) private pure returns (bytes memory) {
         TaxSplit memory t = p.taxSplit;
-        StairParams memory s = p.stairParams;
-        WarmupParams memory w = p.warmup;
         return bytes.concat(
             abi.encodePacked(
                 p.treasuryWallet, p.openPriceE18, p.durationDays, p.thresholdBps, p.treasuryBps, p.buyTaxBps, p.sellTaxBps
             ),
             abi.encodePacked(
                 t.dividendBps, t.burnBps, t.liquidityBps, t.projectBps, t.minHoldingTokens, t.dividendInToken, p.stair
-            ),
+            )
+        );
+    }
+
+    function _packStair(StairParams memory s, bool oversubscribe) private pure returns (bytes memory) {
+        return bytes.concat(
             abi.encodePacked(s.baseTickets, s.poolQuotaBps, s.startTicketPrice, s.ticketsPerRound, s.ticketPriceStepBps),
-            abi.encodePacked(s.floorStepBps, s.limitUpBps, s.alphaBps, s.walletCap, p.oversubscribe),
+            abi.encodePacked(s.floorStepBps, s.limitUpBps, s.alphaBps, s.walletCap, oversubscribe)
+        );
+    }
+
+    function _packSeed(LaunchParams memory p) private pure returns (bytes memory) {
+        WarmupParams memory w = p.warmup;
+        FloorParams memory f = p.floor;
+        return bytes.concat(
             abi.encodePacked(p.seedTarget, p.capPerAddress, w.warmDays, w.levels, w.directPoints, w.indirectPoints),
-            abi.encodePacked(w.jitterBps, w.pointValue, w.bonusCapX, w.inviteeBps, w.maxWeightBps)
+            abi.encodePacked(w.jitterBps, w.pointValue, w.bonusCapX, w.inviteeBps, w.maxWeightBps),
+            abi.encodePacked(f.enabled, f.profitTaxBps, f.injectBps)
         );
     }
 
@@ -166,6 +185,11 @@ library PikaMintArgs {
         p.seedTarget = uint128(_at(b, P_SEED_TARGET, 16));
         p.capPerAddress = uint128(_at(b, P_CAP_PER_ADDRESS, 16));
         p.warmup = warmup();
+        p.floor = FloorParams({
+            enabled: _at(b, P_FLOOR, 1) != 0,
+            profitTaxBps: uint16(_at(b, P_PROFIT_TAX_BPS, 2)),
+            injectBps: uint16(_at(b, P_INJECT_BPS, 2))
+        });
     }
 
     function _copy(uint256 offset, uint256 size) private view returns (bytes memory b) {

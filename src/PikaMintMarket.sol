@@ -3,7 +3,8 @@ pragma solidity 0.8.26;
 
 import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import { IPikaMintMarket } from "./interfaces/IPikaMint.sol";
+import { IPikaMintMarket, FloorMove } from "./interfaces/IPikaMint.sol";
+import { PikaMintFloor } from "./libraries/PikaMintFloor.sol";
 import { PikaMintMath } from "./libraries/PikaMintMath.sol";
 import { PikaMintV2, IMintV2Pair, IMintV2Factory } from "./libraries/PikaMintV2.sol";
 
@@ -46,6 +47,12 @@ interface PikaMintLiquidityLike {
 ///      - Time-weighted prices come from the pair's own cumulative price (the reserves at the start of each block),
 ///        checkpointed here on every transfer: 64 checkpoints at least 60 seconds apart; between two the
 ///        accumulator is interpolated.
+///      - 盈利税回收 (需求 3.11.4; docs/PIKA_PROFIT_TAX_DESIGN.md), for a launch with a reclaim pool: a transfer into the
+///        pair also pays the profit tax, a fixed share of what the sale fetches at the pair's reserves — less the
+///        sell tax, the platform's fee and the pair's not taken off — above what the seller's tokens cost (the
+///        token's ledger). The token swaps that part for quote to the reclaim pool in the same transfer. Anybody's
+///        liquidity add is charged as the sale it looks like, the Mint liquidity contract's too. Tokens the router
+///        sends to the reclaim pool pay the sell tax and the platform's fee as on the pair.
 ///      It holds no funds and has no owner: nothing about it can be changed once its factory is bound.
 contract PikaMintMarket is IPikaMintMarket {
     /// @notice Cap on either trade tax (需求: 0%～5%).
@@ -86,6 +93,9 @@ contract PikaMintMarket is IPikaMintMarket {
         /// @notice When the guard ends (00:00 UTC+8 of day 361): the price limit stops (the token's venue
         ///         restriction runs to the same time). Zero for none.
         uint64 guardUntil;
+        /// @notice 盈利税回收: the launch's reclaim pool and the tax on a sale's profit; zero without it.
+        address reclaim;
+        uint16 profitTaxBps;
     }
 
     enum PoolState {
@@ -142,6 +152,11 @@ contract PikaMintMarket is IPikaMintMarket {
     /// @notice A transfer between the pair and `account` that paid the launch's tax and the platform's fee, both in
     ///         the token (`buy`: the pair sent `amount` and the account received it less both).
     event Levied(address indexed token, address indexed account, bool buy, uint256 amount, uint256 tax, uint256 fee);
+    /// @notice 盈利税回收: a sale's profit tax. `proceeds` less `basis` is the profit; `skim` of the tokens are swapped
+    ///         for `taxQuote`, which the reclaim pool receives.
+    event ProfitTaxed(
+        address indexed token, address indexed account, uint256 amount, uint256 proceeds, uint256 basis, uint256 skim, uint256 taxQuote
+    );
 
     constructor(IMintV2Factory pairFactory_) {
         if (address(pairFactory_).code.length == 0) revert InvalidConfiguration();
@@ -179,6 +194,8 @@ contract PikaMintMarket is IPikaMintMarket {
                 || c.taxSink == address(0) || c.opener == address(0) || c.buyTaxBps > MAX_TAX_BPS
                 || c.sellTaxBps > MAX_TAX_BPS || c.limitUpBps > MAX_LIMIT_UP_BPS
                 || (c.limitUpBps != 0 && c.guardUntil <= block.timestamp)
+                || (c.reclaim != address(0) && c.minter != address(0)) || c.profitTaxBps >= BPS
+                || (c.reclaim == address(0) && c.profitTaxBps != 0)
         ) revert InvalidConfiguration();
         pair = pairFactory.getPair(token, c.quote);
         if (pair == address(0)) pair = pairFactory.createPair(token, c.quote);
@@ -255,13 +272,57 @@ contract PikaMintMarket is IPikaMintMarket {
 
     /// @inheritdoc IPikaMintMarket
     function onPairTransfer(address from, address to, uint256 amount) external returns (uint256 tax, uint256 fee) {
+        (tax, fee,) = _onPair(msg.sender, pools[msg.sender], from, to, amount);
+    }
+
+    /// @inheritdoc IPikaMintMarket
+    function onFloorTransfer(address from, address to, uint256 amount, uint256 basis)
+        external
+        returns (FloorMove memory m)
+    {
         address token = msg.sender;
         Pool storage p = pools[token];
+        if (p.c.reclaim == address(0)) revert UnknownPool();
+        if (from != p.pair && to == p.c.reclaim) {
+            // Tokens for the reclaim pool: a sale to it, which the router pays for (`PikaMintReclaim.redeem`).
+            if (!_exempt(p.c, from)) (m.tax, m.fee) = _levy(token, p, from, false, amount);
+            return m;
+        }
+        Kind kind;
+        (m.tax, m.fee, kind) = _onPair(token, p, from, to, amount);
+        (uint256 t, uint256 q) = PikaMintV2.reserves(IMintV2Pair(p.pair), p.tokenIs0);
+        if (kind == Kind.Buy) {
+            // What the buy took, not more than its tokens need at the pair's reserves: quote left over is a gift.
+            m.paid = Math.min(
+                IERC20(p.c.quote).balanceOf(p.pair) - q, PikaMintFloor.amountIn(amount, q, t)
+            );
+        } else if (kind == Kind.Sale && p.c.profitTaxBps != 0) {
+            uint256 proceeds = PikaMintFloor.proceeds(amount - m.tax, t, q);
+            m.skimQuote = PikaMintFloor.profitTax(proceeds, basis, p.c.profitTaxBps);
+            if (m.skimQuote == 0) return m;
+            // At most 95% of the proceeds: always fewer tokens than the platform's fee and the pair's leave of them.
+            m.skim = PikaMintFloor.amountIn(m.skimQuote, t, q);
+            emit ProfitTaxed(token, from, amount, proceeds, basis, m.skim, m.skimQuote);
+        }
+    }
+
+    /// @dev What a transfer to or from the pair is. `None`: the opening liquidity, a liquidity removal, or the launch's
+    ///      own tax splitter, Mint contract or reclaim pool.
+    enum Kind {
+        None,
+        Buy,
+        Sale
+    }
+
+    function _onPair(address token, Pool storage p, address from, address to, uint256 amount)
+        private
+        returns (uint256 tax, uint256 fee, Kind kind)
+    {
         address pair = p.pair;
         if (p.state != PoolState.Open) {
             // Before the opening only the seed contract's opening liquidity goes in.
             if (p.state != PoolState.Registered || from != p.c.opener || to != pair) revert NotOpen();
-            return (0, 0);
+            return (0, 0, Kind.None);
         }
         if (from == to) revert UnpaidSwap();
         _touch(token, p);
@@ -271,21 +332,39 @@ contract PikaMintMarket is IPikaMintMarket {
             // The pair burns the LP before it sends: a lower supply is a liquidity removal, which moves no price.
             if (supply < p.lpSupply) {
                 p.lpSupply = supply;
-                return (0, 0);
+                return (0, 0, Kind.None);
             }
             _checkBuy(token, p, amount);
-        } else if (from == liquidity && from != address(0)) {
+        } else if (from == liquidity && from != address(0) && p.c.reclaim == address(0)) {
             // The token side of a balanced add; the LP is minted right after (and `sync` records the new supply).
             p.lpSupply = supply;
-            return (0, 0);
+            return (0, 0, Kind.None);
         }
         p.lpSupply = supply;
         address account = buy ? to : from;
-        if (_exempt(p.c, account)) return (0, 0);
-        uint256 rate = uint256(buy ? p.c.buyTaxBps : p.c.sellTaxBps) + PLATFORM_FEE_BPS;
+        if (_exempt(p.c, account)) return (0, 0, Kind.None);
+        kind = buy ? Kind.Buy : Kind.Sale;
+        (tax, fee) = _levy(token, p, account, buy, amount);
+    }
+
+    /// @notice The launch's tax and the platform's fee on `amount` of its tokens bought or sold.
+    function levyOn(address token, uint256 amount, bool buy) external view returns (uint256 tax, uint256 fee) {
+        return _split(pools[token].c, amount, buy);
+    }
+
+    function _split(PoolConfig storage c, uint256 amount, bool buy) private view returns (uint256 tax, uint256 fee) {
+        uint256 rate = uint256(buy ? c.buyTaxBps : c.sellTaxBps) + PLATFORM_FEE_BPS;
         uint256 levy = PikaMintMath.feeAt(amount, rate);
         fee = levy * PLATFORM_FEE_BPS / rate;
         tax = levy - fee;
+    }
+
+    /// @dev Charges the tax and the fee and counts them for the tax splitter.
+    function _levy(address token, Pool storage p, address account, bool buy, uint256 amount)
+        private
+        returns (uint256 tax, uint256 fee)
+    {
+        (tax, fee) = _split(p.c, amount, buy);
         // A token's supply is far below 2^128.
         // forge-lint: disable-next-line(unsafe-typecast)
         p.taxLevied += uint128(tax);
@@ -308,12 +387,13 @@ contract PikaMintMarket is IPikaMintMarket {
         if (price > limit) revert PriceLimit(price, limit);
     }
 
-    /// @dev The launch's tax splitter and Mint contract: neither moves tokens to the pair on anyone's instruction
+    /// @dev The launch's tax splitter, Mint contract and reclaim pool (which only buys): none moves tokens to the pair on anyone's instruction
     ///      (the splitter pays dividends in the token to any address but the pair: audit 2026-12-03, M-L1).
     ///      The seed contract (`opener`) is not exempt once the pool is open: `PikaMintSeed.claim` sends a
     ///      contributor's tokens to any address, and to the pair that is a sale (audit 2026-11-29b, L-1).
     function _exempt(PoolConfig storage c, address account) private view returns (bool) {
-        return account == c.taxSink || (account == c.minter && account != address(0));
+        return account == c.taxSink || (account == c.minter && account != address(0))
+            || (account == c.reclaim && account != address(0));
     }
 
     /// @notice Brings what this contract remembers of `token`'s pair up to date: the LP supply (after a liquidity

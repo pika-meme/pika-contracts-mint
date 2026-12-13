@@ -466,7 +466,9 @@ contract PikaMintMarketForkTest is Test {
             buyTaxBps: 100,
             sellTaxBps: 200,
             limitUpBps: limitUp,
-            guardUntil: until
+            guardUntil: until,
+            reclaim: address(0),
+            profitTaxBps: 0
         });
     }
 

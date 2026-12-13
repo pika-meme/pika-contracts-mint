@@ -8,6 +8,7 @@ import { PikaMintMarket } from "../src/PikaMintMarket.sol";
 import { PikaMintToken } from "../src/PikaMintToken.sol";
 import { PikaMintConfig } from "../src/PikaMintConfig.sol";
 import { PikaMintFactory } from "../src/PikaMintFactory.sol";
+import { PikaMintReclaim } from "../src/PikaMintReclaim.sol";
 import { PikaMintSeed } from "../src/PikaMintSeed.sol";
 import { PikaStairMint } from "../src/PikaStairMint.sol";
 import { PikaMintTaxSplitter } from "../src/PikaMintTaxSplitter.sol";
@@ -53,8 +54,7 @@ contract PikaMintWarmupForkTest is MintCreate {
             USDT,
             address(seedImpl),
             address(new PikaStairMint(market)),
-            address(new PikaMintTaxSplitter(market))
-        );
+            address(new PikaMintTaxSplitter(market)), address(new PikaMintReclaim(address(1))));
         market.bindFactory(address(factory));
     }
 

@@ -9,6 +9,7 @@ import { PikaMintMarket } from "../src/PikaMintMarket.sol";
 import { PikaMintToken } from "../src/PikaMintToken.sol";
 import { PikaMintConfig, Bounds } from "../src/PikaMintConfig.sol";
 import { PikaMintFactory } from "../src/PikaMintFactory.sol";
+import { PikaMintReclaim } from "../src/PikaMintReclaim.sol";
 import { PikaMintSeed } from "../src/PikaMintSeed.sol";
 import { PikaStairMint } from "../src/PikaStairMint.sol";
 import { PikaMintTaxSplitter } from "../src/PikaMintTaxSplitter.sol";
@@ -73,8 +74,7 @@ contract PikaMintLaunchForkTest is MintCreate {
         PikaStairMint stairImpl = new PikaStairMint(market);
         PikaMintTaxSplitter splitterImpl = new PikaMintTaxSplitter(market);
         factory = new PikaMintFactory(
-            market, config, USDT, address(seedImpl), address(stairImpl), address(splitterImpl)
-        );
+            market, config, USDT, address(seedImpl), address(stairImpl), address(splitterImpl), address(new PikaMintReclaim(address(1))));
         market.bindFactory(address(factory));
         router = new PikaMintRouter(market);
     }
