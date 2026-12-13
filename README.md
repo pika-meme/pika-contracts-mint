@@ -211,10 +211,11 @@ tagged commit:
 ## Deployments
 
 - **BNB Chain mainnet:** not deployed.
-- **BNB Chain testnet:** quote a test USDT. Deployed from `v2.0.0`.
+- **BNB Chain testnet:** quote a test USDT. Deployed from `v2.1.0`.
 
   | Contract | Address |
   | --- | --- |
-  | Factory | `0x99AAE08e05240093004dfb1F945cd0cf32207c9c` |
-  | Market | `0x84ce848D383EF8670C851A97210aE95785ab61C8` |
-  | Token implementation | `0xf99cC069e626A9f4d6a32AcC0e79b8fD67C9846f` |
+  | Factory | `0xc57f24C6459cA1B76872283721692ce480404b06` |
+  | Market | `0xCfB9bF89AedC8a1bb81A579bE5C916F78875F1d5` |
+  | Token implementation | `0x5794Adb232249620c8c9172ea74C3ec050fce339` |
+  | Reclaim pool implementation | `0x56a07166084EFc23a9C1f5CecC4073A122cD681B` |
